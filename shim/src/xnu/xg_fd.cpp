@@ -32,6 +32,12 @@ struct xg_fd_sel {
 static xg_fd_sel xg_fd_sels[XG_FD_NINST];
 static IOLock *xg_fd_sel_lock;
 
+struct xg_fd_xnu_node {
+	void	*handle;
+	char	name[32];
+};
+static xg_fd_xnu_node xg_fd_xnu_nodes[XG_FD_NCDEV];
+
 enum { XS_NONE, XS_BUSY, XS_READY, XS_FAILED };
 static volatile UInt32 xg_fd_state;
 static int xg_fd_major = -1;
@@ -303,6 +309,59 @@ xg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg)
 	return (error);
 }
 
+/* Open a DRM node on behalf of a sandboxed caller that cannot access /dev/dri, via XeGfxAccel's 'XGDR' client. */
+extern "C" int
+xg_fd_remote_open(int drm_minor, int *minor_out)
+{
+	char want[32];
+	int slot = -1, inst, error;
+
+	if (minor_out == NULL)
+		return (EINVAL);
+	if (drm_minor >= 128 && drm_minor < 192)
+		snprintf(want, sizeof(want), "dri/renderD%d", drm_minor);
+	else if (drm_minor >= 0 && drm_minor < 64)
+		snprintf(want, sizeof(want), "dri/card%d", drm_minor);
+	else
+		return (EINVAL);
+	if (xg_fd_sel_lock != NULL) {
+		IOLockLock(xg_fd_sel_lock);
+		for (int i = 0; i < XG_FD_NCDEV; i++) {
+			if (xg_fd_xnu_nodes[i].handle != NULL && strcmp(xg_fd_xnu_nodes[i].name, want) == 0) {
+				slot = i;
+				break;
+			}
+		}
+		IOLockUnlock(xg_fd_sel_lock);
+	}
+	if (slot < 0)
+		return (ENOENT);
+	inst = xg_fd_inst_alloc(slot);
+	if (inst < 0)
+		return (EMFILE);
+	error = xg_fd_errno(xg_fd_dev_open(inst, FREAD | FWRITE));
+	if (error != 0) {
+		xg_fd_inst_free(inst);
+		return (error);
+	}
+	*minor_out = XG_FD_INST_MINOR(inst, slot);
+	return (0);
+}
+
+extern "C" int
+xg_fd_remote_close(int minor, int expected_pid)
+{
+	int inst = xg_fd_inst_of(xg_fd_makedev(0, minor));
+	int owner;
+
+	if (inst < 0)
+		return (EBADF);
+	owner = xg_fd_inst_owner(inst);
+	if (owner < 0 || (expected_pid >= 0 && owner != expected_pid))
+		return (EBADF);
+	return (xg_fd_d_close(xg_fd_makedev(0, minor), 0, 0, NULL));
+}
+
 static int
 xg_fd_d_select(dev_t dev, int which, void *wql, struct proc *p)
 {
@@ -384,6 +443,12 @@ xg_fd_xnu_node_create(int slot, unsigned int uid, unsigned int gid, int mode, co
 	    "%s", name);
 	if (h == NULL)
 		return (EEXIST);
+	if (slot >= 0 && slot < XG_FD_NCDEV && xg_fd_sel_lock != NULL) {
+		IOLockLock(xg_fd_sel_lock);
+		xg_fd_xnu_nodes[slot].handle = h;
+		strlcpy(xg_fd_xnu_nodes[slot].name, name, sizeof(xg_fd_xnu_nodes[slot].name));
+		IOLockUnlock(xg_fd_sel_lock);
+	}
 	*handlep = h;
 	return (0);
 }
@@ -391,6 +456,17 @@ xg_fd_xnu_node_create(int slot, unsigned int uid, unsigned int gid, int mode, co
 extern "C" void
 xg_fd_xnu_node_remove(void *handle)
 {
+	if (handle != NULL && xg_fd_sel_lock != NULL) {
+		IOLockLock(xg_fd_sel_lock);
+		for (int i = 0; i < XG_FD_NCDEV; i++) {
+			if (xg_fd_xnu_nodes[i].handle == handle) {
+				xg_fd_xnu_nodes[i].handle = NULL;
+				xg_fd_xnu_nodes[i].name[0] = '\0';
+				break;
+			}
+		}
+		IOLockUnlock(xg_fd_sel_lock);
+	}
 	devfs_remove(handle);
 }
 

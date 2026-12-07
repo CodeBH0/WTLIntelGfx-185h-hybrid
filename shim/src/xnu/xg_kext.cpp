@@ -164,6 +164,14 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
 		*(int *)p4 = xg_fd_remote_ioctl((int)(uintptr_t)p1, (unsigned long)p2, (unsigned long long)(uintptr_t)p3);
 		return kIOReturnSuccess;
 	}
+	if (name && name->isEqualTo("xgDrmOpen") && p2 && p4) {
+		*(int *)p4 = xg_fd_remote_open((int)(uintptr_t)p1, (int *)p2);
+		return kIOReturnSuccess;
+	}
+	if (name && name->isEqualTo("xgDrmClose") && p4) {
+		*(int *)p4 = xg_fd_remote_close((int)(uintptr_t)p1, (int)(intptr_t)p2);
+		return kIOReturnSuccess;
+	}
 	/* "xgTrace" (const char *line): XeGfxAccel's state, stored with the console trace (thread context only) */
 	if (name && name->isEqualTo("xgTrace") && p1 && gLogLock) {
 		IOInterruptState is = IOSimpleLockLockDisableInterrupt(gLogLock);
