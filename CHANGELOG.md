@@ -6,6 +6,17 @@
 
 ## 2026-12-07
 
+### v2.0.0-185h：开机直进 Metal 态、OpenCore 单次禁用逃生入口与完整发行打包
+- **OpenCore 单次禁用逃生通道（`XeGfxSafe.efi` + `-xegfxoff`）**：
+  - 新增独立 freestanding UEFI 应用 [efi/xegfx-safe/XeGfxSafe.c](efi/xegfx-safe/XeGfxSafe.c) 与构建脚本 [efi/xegfx-safe/build_efi.py](efi/xegfx-safe/build_efi.py)，在 OpenCore 菜单提供 `XeGfx: Start once without Intel GPU Metal`（向 Apple NVRAM `boot-args` 追加 `-xegfxoff`，依赖 `NVRAM.Delete` 在下次重启自动清除，不覆盖 NullMoth 的 `NullMothSafe.efi`）。
+  - 统一 `-xegfxoff` 语义：禁用 `XeGfx`、`XeGfxAccel`、`XeGfxAGDC`、`run_stages.py` 与 `xegfx-watch`，同时保留 `XeGfxIntelFB` 提供纯软件安全桌面（避免 21LE GOP 显存位于 BAR 外导致黑屏）。
+- **开机直接进入 Metal 3 加速桌面**：
+  - `XeGfx.kext` 新增 `0x7d558086` PCI 匹配（`XeGfxResidentPCI`），内置 `xegfx.gtawake=2`，开机自动推进 stages 1–7（受 `xegfx=1`、`-xegfxoff`、`-xegfxnoauto` 门控；BIOS 独显直连下无 `8086:7d55` 零加载）。
+  - `XeGfxAGDC.kext` 监听 `XeGfxIntelFramebuffer` 发布并带早启动重试，自动开启 `AGDC=1` 与 `K5=1`。
+  - `XeGfxAccel.kext` 自动注册 head 4 display pipe 与 `iop=1`，并在 `XeGfxIntelFB` 完成 `enableController()`（`XeGfxControllerReady=true`）后自动补发 `deliverModeChange()`，消除早期空指针 panic 与 `pipe->active=0` 黑屏。
+  - `run_stages.py` 检测到内核已就绪时直接记录退出，不再 `kickstart -k WindowServer`；`xegfx-watch` 零拷贝翻屏启用延迟由 30 s 缩至 3 s。
+- **完整包与 EFI 配置脚本**：新增 [package/install.sh](package/install.sh)、[package/uninstall.sh](package/uninstall.sh)、[package/configure-efi-escape.py](package/configure-efi-escape.py)、[package/build_release_tarball.py](package/build_release_tarball.py) 与 [package/安装说明.md](package/安装说明.md)。
+
 ### 修复 App Sandbox 沙盒应用 Metal 不可用（照片不渲染 / Goodnotes 崩溃）
 - **`XeGfx.kext`**：在 `xg_fd.cpp` 记录 devfs 节点槽位名称映射，新增 `xg_fd_remote_open()` / `xg_fd_remote_close()`，并通过 `XeGfxResident::callPlatformFunction` 暴露 `"xgDrmOpen"` / `"xgDrmClose"`。
 - **`XeGfxAccel.kext`**：扩展 `'XGDR'`（`IOAccelXeGfxDRMClient`）用户客户端，新增 selector `2`（远程打开 DRM 节点）与 selector `3`（远程关闭），在 `initWithTask` 记录所属 PID 并在 `clientClose` / `free` 自动回收全部未关闭实例，防止进程异常退出造成内核句柄泄漏。

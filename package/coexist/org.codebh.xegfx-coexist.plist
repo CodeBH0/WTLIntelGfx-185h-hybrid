@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.codebh.xegfx-coexist</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/Library/Application Support/XeGfxCoexist/run_stages.py</string>
+        <string>/var/log/xegfx-coexist</string>
+        <string>/Library/Application Support/XeGfxCoexist/mtlprobe</string>
+        <string>--coexist-boot</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardErrorPath</key>
+    <string>/var/log/xegfx-coexist.err</string>
+</dict>
+</plist>

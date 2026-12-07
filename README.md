@@ -1,6 +1,10 @@
+![Gemini](https://img.shields.io/badge/AI-Gemini-4285F4)
+![GPT](https://img.shields.io/badge/AI-GPT-10A37F)
+![DeepSeek](https://img.shields.io/badge/AI-DeepSeek-4D6BFE)
+
 # WTLIntelGfx-185h-hybrid
 
-> **说明**：本仓库为个人适配进度存档，用于记录与备份本机环境下的核显驱动改动。因个人精力有限，**不处理任何 Pull Request 与 Issue**，敬请谅解。
+> **说明**：本仓库为个人适配与优化进度存档，主要围绕本机环境持续迭代。因个人精力有限，无法及时响应或处理所有 Pull Request 与 Issue。
 
 ## 本机环境
 
@@ -12,13 +16,15 @@
 
 ## 当前可用状态
 
-- BIOS「核显模式」下内屏正常点亮、背光调节正常，桌面加速与日常流畅度可用。
+- BIOS「核显模式」下**开机直接进入 Metal 3 加速桌面**（内核自动推进 stages 1–7、AGDC/K5、head 4 display pipe 与 `iop=1`，无需 WindowServer 二次重启），背光调节与日常流畅度可用。
+- 提供独立 OpenCore 单次禁用逃生工具 `XeGfxSafe.efi`（`XeGfx: Start once without Intel GPU Metal`，向 NVRAM 追加 `-xegfxoff` 退回 `XeGfxIntelFB` 纯软件安全桌面，下次重启自动恢复；不覆盖 NullMoth 的 `NullMothSafe.efi`）。
 - 与 NullMoth 独显栈静态隔离共存，通过 BIOS 切换「核显模式 / 独显直连」即可自动切换驱动。
 - 常见 App Sandbox 沙盒应用（如系统「照片」、Goodnotes 等）可正常使用核显 Metal。
 - 核显休眠唤醒（S3/S0ix）、动态 modeset 以及 BIOS 混合模式热切换仍未支持。
 
-具体改动记录与技术细节请直接查看：
+具体改动记录、安装说明与技术细节请直接查看：
 
+- [完整包安装与卸载说明（package/安装说明.md）](package/安装说明.md)
 - [更新日志（CHANGELOG.md）](CHANGELOG.md)
 - [驱动工作原理（docs/HOW-IT-WORKS.md）](docs/HOW-IT-WORKS.md)
 - [用户态构建说明（userland/BUILD.md）](userland/BUILD.md)
