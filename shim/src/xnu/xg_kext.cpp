@@ -17,6 +17,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <mach/kmod.h>
+#include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <string.h>
@@ -89,6 +90,7 @@ unsigned long long xg_boot_fb_phys, xg_boot_fb_size;
 class XeGfxResident : public IOService {
 	OSDeclareDefaultStructors(XeGfxResident)
 public:
+	IOService *probe(IOService *provider, SInt32 *score) override;
 	bool start(IOService *provider) override;
 	using IOService::callPlatformFunction;
 	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
@@ -146,6 +148,30 @@ static size_t gLogLen;
 static IOSimpleLock *gLogLock;
 static IOLock *gSnapLock;	/* GGTT entry behind PLANE_SURF_1_A at probe time, 0 if unknown */
 
+static void xg_advance_stages(int target);
+
+static bool
+xg_auto_boot_enabled(void)
+{
+	int v = 0;
+	if (PE_parse_boot_argn("-xegfxoff", &v, sizeof(v)))
+		return false;
+	if (PE_parse_boot_argn("-xegfxnoauto", &v, sizeof(v)))
+		return false;
+	int en = 0;
+	return PE_parse_boot_argn("xegfx", &en, sizeof(en)) && en == 1;
+}
+
+IOService *
+XeGfxResident::probe(IOService *provider, SInt32 *score)
+{
+	if (gResident != nullptr)
+		return nullptr;
+	if (OSDynamicCast(IOPCIDevice, provider) != nullptr && !xg_auto_boot_enabled())
+		return nullptr;
+	return IOService::probe(provider, score);
+}
+
 bool
 XeGfxResident::start(IOService *provider)
 {
@@ -153,6 +179,11 @@ XeGfxResident::start(IOService *provider)
 		return false;
 	gResident = this;
 	registerService();
+	if (OSDynamicCast(IOPCIDevice, provider) != nullptr && xg_auto_boot_enabled()) {
+		IOLog("XeGfx: PCI auto-boot on %s, running stages 1..7\n", provider->getName());
+		xg_advance_stages(7);
+		IOLog("XeGfx: PCI auto-boot finished at stage %d\n", gStage);
+	}
 	return true;
 }
 
@@ -612,17 +643,13 @@ xg_run_stage(int s)
 	return rc;
 }
 
-static int
-xegfx_stage_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+static void
+xg_advance_stages(int target)
 {
-	int v = gStage, err = sysctl_handle_int(nullptr, &v, 0, req);
-
-	if (err || !req->newptr)
-		return err;
-	if (v < 0 || v > 7)
-		return EINVAL;
+	if (target < 0 || target > 7)
+		return;
 	IOLockLock(gStageLock);
-	while (gStage < v) {
+	while (gStage < target) {
 		int s = gStage + 1, rc = xg_run_stage(s);
 		gResult[s] = rc;
 		if (gResident)
@@ -632,6 +659,18 @@ xegfx_stage_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 		gStage = s;
 	}
 	IOLockUnlock(gStageLock);
+}
+
+static int
+xegfx_stage_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	int v = gStage, err = sysctl_handle_int(nullptr, &v, 0, req);
+
+	if (err || !req->newptr)
+		return err;
+	if (v < 0 || v > 7)
+		return EINVAL;
+	xg_advance_stages(v);
 	return 0;
 }
 
@@ -1003,6 +1042,11 @@ xg_unimpl(const char *name)
 extern "C" kern_return_t
 _start(kmod_info_t *ki, void *)
 {
+	int off = 0;
+	if (PE_parse_boot_argn("-xegfxoff", &off, sizeof(off))) {
+		IOLog("XeGfx: disabled by -xegfxoff boot-arg\n");
+		return KERN_FAILURE;
+	}
 	gKextBase = ki ? ki->address : 0;
 	gIrqoffCall = thread_call_allocate(xg_irqoff_check, nullptr);
 	gStageLock = IOLockAlloc();
@@ -1018,10 +1062,11 @@ _start(kmod_info_t *ki, void *)
 	 * FreeBSD ("GuC is known to be broken"), which on Meteor/Arrow Lake means no submission at all and a wedged GT
 	 * (Legion N-225 to N-227). The guard can override both per experiment.
 	 */
-	strlcpy(xg_env, "compat.linuxkpi.i915_disable_display=1 compat.linuxkpi.i915_enable_guc=3", sizeof(xg_env));
+	strlcpy(xg_env, "compat.linuxkpi.i915_disable_display=1 compat.linuxkpi.i915_enable_guc=3 xegfx.gtawake=2", sizeof(xg_env));
 	for (auto *o : gOids)
 		sysctl_register_oid(o);
-	IOService::publishResource("XeGfxArm");
+	if (!xg_auto_boot_enabled())
+		IOService::publishResource("XeGfxArm");
 	return KERN_SUCCESS;
 }
 

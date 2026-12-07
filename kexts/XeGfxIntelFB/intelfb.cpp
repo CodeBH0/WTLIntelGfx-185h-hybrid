@@ -363,6 +363,8 @@ public:
     IOReturn enableController() override {
         IOReturn result = IONDRVFramebuffer::enableController();
         setProperty("XeGfxEnableResult", (unsigned long long)(uint32_t)result, 32);
+        if (result == kIOReturnSuccess)
+            setProperty("XeGfxControllerReady", kOSBooleanTrue);
         XIFBLOG("enableController result %#x", (unsigned)result);
         return result;
     }
@@ -421,7 +423,7 @@ public:
         return kIOReturnSuccess;
     }
     IOService *probe(IOService *provider, SInt32 *score) override {
-        if (!xegfx_boot_enabled()) return nullptr;
+        if (!xegfx_fb_boot_enabled()) return nullptr;
         int off = 0;
         if (PE_parse_boot_argn("-xeintelfboff", &off, sizeof off)) { XIFBLOG("off by boot-arg"); return nullptr; }
         if (xifbGuardEnabled() && xifbGuardTripped()) { XIFBLOG("boot guard tripped (two starts before the 120 s clear): declining"); return nullptr; }
@@ -608,7 +610,7 @@ class XeGfxBacklight : public IODisplayParameterHandler {
     IODisplay *fDisplay = nullptr;
 public:
     IOService *probe(IOService *provider, SInt32 *score) override {
-        return !xegfx_boot_enabled() || xifbBlOff() ? nullptr : IODisplayParameterHandler::probe(provider, score);
+        return !xegfx_fb_boot_enabled() || xifbBlOff() ? nullptr : IODisplayParameterHandler::probe(provider, score);
     }
     bool start(IOService *provider) override {
         if (!IODisplayParameterHandler::start(provider)) return false;

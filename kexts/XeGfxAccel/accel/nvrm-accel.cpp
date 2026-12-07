@@ -394,6 +394,9 @@ public:
 OSDefineMetaClassAndStructors(IOAccelXeGfxDRMClient, IOUserClient)
 #endif
 
+#ifdef NMX_XEGFX
+static void nvXeScheduleAutoArm(void);
+#endif
 class NVAccel : public IOGraphicsAccelerator2 {
     OSDeclareDefaultStructors(NVAccel)
     NM_TAHOE_FWD(NVAccel)
@@ -548,7 +551,16 @@ public:
         if (idx >= kNvMaxFB) what = "OUT OF RANGE -- this head will get no pipe";
         else {
             newService->retain();
-            if (OSCompareAndSwapPtr(nullptr, newService, (void *volatile *)&me->fFBs[idx])) OSBitOrAtomic(1u << idx, &gNvHeadsPublished);
+            if (OSCompareAndSwapPtr(nullptr, newService, (void *volatile *)&me->fFBs[idx])) {
+                OSBitOrAtomic(1u << idx, &gNvHeadsPublished);
+#ifdef NMX_XEGFX
+                if (!gNvHeadless && idx == 4) {
+                    int noauto = 0;
+                    if (!PE_parse_boot_argn("-xegfxnoauto", &noauto, sizeof noauto))
+                        nvXeScheduleAutoArm();
+                }
+#endif
+            }
             else { newService->release(); what = "DUPLICATE -- the first one keeps the slot"; }
         }
         newService->retain();
@@ -768,8 +780,9 @@ public:
         }
         return added;
     }
-    void onCountGrewLocked() {
-        deliverModeChange();
+    void onCountGrewLocked(bool sendModeChange = true) {
+        if (sendModeChange) deliverModeChange();
+        else ALOG("  deferring deliverModeChange until IOFramebuffer::enableController() completes");
         gNvAccelArmed = 1;
         if (fMetalPlugin && !getProperty("MetalPluginName")) {
             setProperty("MetalPluginName", fMetalPlugin);
@@ -787,6 +800,40 @@ public:
         if (fRegLock) IOLockLock(fRegLock);
         registerFramebufferLocked(how);
         if (fRegLock) IOLockUnlock(fRegLock);
+    }
+    bool autoArmHead4(bool *outNeedModeChange) {
+        if (outNeedModeChange) *outNeedModeChange = false;
+        if (!fDM) return false;
+        IOService *fb = fFBs[4];
+        if (!fb) return false;
+        for (int w = 0; w < 60 && !fb->getProperty("IOFBDependentIndex"); w++) IOSleep(50);
+        gNvScanout = 1;
+        if (fRegLock) IOLockLock(fRegLock);
+        unsigned before = fDM->getFramebufferCount();
+        registerPendingLocked("auto-arm");
+        unsigned after = fDM->getFramebufferCount();
+        bool ctrlReady = (fb->getProperty("XeGfxControllerReady") == kOSBooleanTrue);
+        if (after > before) {
+            onCountGrewLocked(ctrlReady);
+            if (!ctrlReady && outNeedModeChange) *outNeedModeChange = true;
+        }
+        if (fRegLock) IOLockUnlock(fRegLock);
+        return (gNvHeadsPiped & (1u << 4)) != 0;
+    }
+    void waitControllerAndDeliverModeChange() {
+        IOService *fb = fFBs[4];
+        if (!fb) return;
+        for (int w = 0; w < 3000; w++) {
+            if (fb->getProperty("XeGfxControllerReady") == kOSBooleanTrue) {
+                if (fRegLock) IOLockLock(fRegLock);
+                deliverModeChange();
+                if (fRegLock) IOLockUnlock(fRegLock);
+                ALOG("auto-arm: XeGfxControllerReady observed after %d ms, deliverModeChange() completed", w * 10);
+                return;
+            }
+            IOSleep(10);
+        }
+        ALOG("auto-arm: timed out waiting 30 s for XeGfxControllerReady; skipping deliverModeChange()");
     }
     bool registerFramebufferLocked(int how) {
         if (!fDM) { ALOG("registerFramebuffer(%d): no display machine", how); return false; }
@@ -1878,12 +1925,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     return kIOReturnSuccess;
 }
 
-static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS
+static int nvAccelSetIop(NVAccel *a, int v)
 {
-    int v = gNvIop;
-    int err = sysctl_handle_int(oidp, &v, 0, req);
-    if (err || req->newptr == 0) return err;
-    NVAccel *a = NVAccel::gAccel;
     if (!a) return ENXIO;
     if (v) {
         OSDictionary *caps = OSDictionary::withCapacity(2);
@@ -1900,6 +1943,37 @@ static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS
         ALOG("iop: " ACCEL_CTL_PREFIX "iop=0 -- capabilities removed, transaction hooks answer as the base class");
     }
     return 0;
+}
+
+#ifdef NMX_XEGFX
+static thread_call_t gXeAutoArmCall = nullptr;
+static void nvXeAutoArmWork(thread_call_param_t, thread_call_param_t)
+{
+    NVAccel *a = NVAccel::gAccel;
+    if (!a || gNvHeadless) return;
+    bool needModeChange = false;
+    if (a->autoArmHead4(&needModeChange)) {
+        if (!gNvIop) {
+            nvAccelSetIop(a, 1);
+            ALOG("auto-arm: head 4 display pipe + iop=1 ready before WindowServer");
+        }
+        if (needModeChange)
+            a->waitControllerAndDeliverModeChange();
+    }
+}
+static void nvXeScheduleAutoArm(void)
+{
+    if (!gXeAutoArmCall) gXeAutoArmCall = thread_call_allocate(nvXeAutoArmWork, nullptr);
+    if (gXeAutoArmCall) thread_call_enter(gXeAutoArmCall);
+}
+#endif
+
+static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gNvIop;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    return nvAccelSetIop(NVAccel::gAccel, v);
 }
 ACCEL_SYSCTL(PROC, ACCEL_OID(iop), CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             NULL, 0, nvacceliop_sysctl, "I",

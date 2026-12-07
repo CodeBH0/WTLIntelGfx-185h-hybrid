@@ -361,7 +361,13 @@ static void nvdaAgdcWorkBody(void)
 {
     if (gAgdcWant == 1 && !gAgdc) {
         IOService *pci = nullptr, *fb = nullptr; nvdaAgdcTargets(&pci, &fb);
+#ifdef NMX_XEGFX
+        for (int w = 0; w < 60 && (!pci || !fb); w++) { IOSleep(50); nvdaAgdcTargets(&pci, &fb); }
+#endif
         if (!pci || !fb) { gAgdcState = -1; FBLOG("AGDC: no PCI device or no framebuffer yet (pci %p fb %p)", pci, fb); return; }
+#ifdef NMX_XEGFX
+        for (int w = 0; w < 60 && !fb->getProperty("IOFBDependentIndex"); w++) IOSleep(50);
+#endif
         nvdaAgdcScan(pci);
         NVDADeviceControl *d = OSTypeAlloc(NVDADeviceControl);
         if (!d) { gAgdcState = -2; FBLOG("AGDC: alloc failed"); nvdaAgdcDropFB(); return; }
@@ -449,6 +455,16 @@ static void nvdaAgdcInstallSysctl(void)
 
 class NVDAGDCLoader : public IOService {
     OSDeclareDefaultStructors(NVDAGDCLoader)
+#ifdef NMX_XEGFX
+    IONotifier *fFbNote = nullptr;
+    static bool fbPublished(void *, void *, IOService *newService, IONotifier *) {
+        if (!newService || gAgdc || gAgdcWant == 1) return true;
+        gAgdcWant = 1;
+        if (!gAgdcCall) gAgdcCall = thread_call_allocate(nvdaAgdcWork, nullptr);
+        if (gAgdcCall) thread_call_enter(gAgdcCall);
+        return true;
+    }
+#endif
 public:
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -465,10 +481,31 @@ bool NVDAGDCLoader::start(IOService *provider)
 #ifdef NMX_XEGFX
     { int v = 0; if (PE_parse_boot_argn("xegfxagdc_fbcapex", &v, sizeof v)) gAgdcFbcapex = v != 0; }   // <wtl> A/B switch, off by default </wtl>
 #endif
-    nvdaAgdcInstallSysctl(); FBLOG("loaded; idle until `sysctl debug.%s=1`", sysctl__debug_nvrmfb_agdc.oid_name); return true;
+    nvdaAgdcInstallSysctl();
+#ifdef NMX_XEGFX
+    {
+        int headless = 0, fboff = 0, noauto = 0;
+        bool isHeadless = PE_parse_boot_argn("xegfx-headless", &headless, sizeof headless) && headless == 1;
+        bool isFbOff = PE_parse_boot_argn("-xeintelfboff", &fboff, sizeof fboff) != 0;
+        bool isNoAuto = PE_parse_boot_argn("-xegfxnoauto", &noauto, sizeof noauto) != 0;
+        if (!isHeadless && !isFbOff && !isNoAuto) {
+            gAgdcK5 = 1;
+            if (OSDictionary *match = IOService::serviceMatching(AGDC_FB_CLASS)) {
+                fFbNote = IOService::addMatchingNotification(gIOFirstPublishNotification, match, &NVDAGDCLoader::fbPublished, this, nullptr, 0);
+                match->release();
+            }
+            FBLOG("loaded; auto-arming AGDC + K5 on %s", AGDC_FB_CLASS);
+            return true;
+        }
+    }
+#endif
+    FBLOG("loaded; idle until `sysctl debug.%s=1`", sysctl__debug_nvrmfb_agdc.oid_name); return true;
 }
 void NVDAGDCLoader::stop(IOService *provider)
 {
+#ifdef NMX_XEGFX
+    if (fFbNote) { fFbNote->remove(); fFbNote = nullptr; }
+#endif
     nvdaAgdcRemoveSysctl();
     if (gAgdcCall) {
         thread_call_cancel(gAgdcCall); int spins = 0;
