@@ -273,23 +273,122 @@ static IOReturn nvXeWsMark(IOExternalMethodArguments *a);   // <wsmark> selector
 // user clients. libdrm sends its ioctls here with the minor of its read-only fd, XeGfx checks the caller opened it.
 class IOAccelXeGfxDRMClient : public IOUserClient {
     OSDeclareDefaultStructors(IOAccelXeGfxDRMClient)
+    static constexpr unsigned kMaxRemoteMinors = 64;
+    IOLock *fLock = nullptr;
+    int     fOwnerPid = -1;
+    int     fRemoteMinors[kMaxRemoteMinors];
+
+    static IOService *residentService() {
+        static IOService *res;
+        if (!res) {
+            OSDictionary *m = serviceMatching("XeGfxResident");
+            if (m) res = waitForMatchingService(m, 1000ULL * 1000 * 1000);
+        }
+        return res;
+    }
+    void closeAllRemoteMinors() {
+        int toClose[kMaxRemoteMinors];
+        unsigned n = 0;
+        if (fLock) IOLockLock(fLock);
+        for (unsigned i = 0; i < kMaxRemoteMinors; i++) {
+            if (fRemoteMinors[i] >= 0) {
+                toClose[n++] = fRemoteMinors[i];
+                fRemoteMinors[i] = -1;
+            }
+        }
+        if (fLock) IOLockUnlock(fLock);
+        if (n == 0) return;
+        IOService *res = residentService();
+        if (!res) return;
+        const OSSymbol *fn = OSSymbol::withCStringNoCopy("xgDrmClose");
+        for (unsigned i = 0; i < n; i++) {
+            int err = 0;
+            res->callPlatformFunction(fn, false, (void *)(uintptr_t)toClose[i],
+                                      (void *)(intptr_t)fOwnerPid, nullptr, &err);
+        }
+        if (fn) fn->release();
+    }
 public:
-    IOReturn clientClose() APPLE_KEXT_OVERRIDE { terminate(); return kIOReturnSuccess; }
+    bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE {
+        if (!IOUserClient::initWithTask(owningTask, securityID, type)) return false;
+        fOwnerPid = proc_selfpid();
+        for (unsigned i = 0; i < kMaxRemoteMinors; i++) fRemoteMinors[i] = -1;
+        fLock = IOLockAlloc();
+        return fLock != nullptr;
+    }
+    IOReturn clientClose() APPLE_KEXT_OVERRIDE {
+        closeAllRemoteMinors();
+        terminate();
+        return kIOReturnSuccess;
+    }
+    void free() APPLE_KEXT_OVERRIDE {
+        closeAllRemoteMinors();
+        if (fLock) { IOLockFree(fLock); fLock = nullptr; }
+        IOUserClient::free();
+    }
     IOReturn externalMethod(uint32_t sel, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
                             OSObject *, void *) APPLE_KEXT_OVERRIDE {
-        static IOService *res;
         if (sel == 1) return nvXeWsMark(a);   // <wsmark>
-        if (sel != 0 || a->scalarInputCount != 3 || a->scalarOutputCount != 1) return kIOReturnBadArgument;
-        if (!res) { OSDictionary *m = serviceMatching("XeGfxResident"); if (m) res = waitForMatchingService(m, 1000ULL * 1000 * 1000); }
+        IOService *res = residentService();
         if (!res) return kIOReturnNotAttached;
-        int err = EIO;
-        const OSSymbol *fn = OSSymbol::withCStringNoCopy("xgDrmIoctl");
-        IOReturn r = res->callPlatformFunction(fn, false, (void *)(uintptr_t)a->scalarInput[0],
-                                               (void *)(uintptr_t)a->scalarInput[1],
-                                               (void *)(uintptr_t)a->scalarInput[2], &err);
-        if (fn) fn->release();
-        a->scalarOutput[0] = (uint64_t)err;
-        return r;
+        if (sel == 0) {
+            if (a->scalarInputCount != 3 || a->scalarOutputCount != 1) return kIOReturnBadArgument;
+            int err = EIO;
+            const OSSymbol *fn = OSSymbol::withCStringNoCopy("xgDrmIoctl");
+            IOReturn r = res->callPlatformFunction(fn, false, (void *)(uintptr_t)a->scalarInput[0],
+                                                   (void *)(uintptr_t)a->scalarInput[1],
+                                                   (void *)(uintptr_t)a->scalarInput[2], &err);
+            if (fn) fn->release();
+            a->scalarOutput[0] = (uint64_t)err;
+            return r;
+        }
+        if (sel == 2) {   // xgDrmOpen(drm_minor) -> (errno, minor)
+            if (a->scalarInputCount != 1 || a->scalarOutputCount != 2) return kIOReturnBadArgument;
+            int err = EIO, minor = -1;
+            const OSSymbol *fn = OSSymbol::withCStringNoCopy("xgDrmOpen");
+            IOReturn r = res->callPlatformFunction(fn, false, (void *)(uintptr_t)a->scalarInput[0],
+                                                   &minor, nullptr, &err);
+            if (fn) fn->release();
+            if (r == kIOReturnSuccess && err == 0 && minor >= 0) {
+                bool stored = false;
+                IOLockLock(fLock);
+                for (unsigned i = 0; i < kMaxRemoteMinors; i++) {
+                    if (fRemoteMinors[i] < 0) { fRemoteMinors[i] = minor; stored = true; break; }
+                }
+                IOLockUnlock(fLock);
+                if (!stored) {
+                    int cerr = 0;
+                    const OSSymbol *cfn = OSSymbol::withCStringNoCopy("xgDrmClose");
+                    res->callPlatformFunction(cfn, false, (void *)(uintptr_t)minor,
+                                              (void *)(intptr_t)fOwnerPid, nullptr, &cerr);
+                    if (cfn) cfn->release();
+                    err = EMFILE;
+                    minor = -1;
+                }
+            }
+            a->scalarOutput[0] = (uint64_t)err;
+            a->scalarOutput[1] = (uint64_t)(uint32_t)minor;
+            return r;
+        }
+        if (sel == 3) {   // xgDrmClose(minor) -> (errno)
+            if (a->scalarInputCount != 1 || a->scalarOutputCount != 1) return kIOReturnBadArgument;
+            int minor = (int)a->scalarInput[0];
+            bool found = false;
+            IOLockLock(fLock);
+            for (unsigned i = 0; i < kMaxRemoteMinors; i++) {
+                if (fRemoteMinors[i] == minor) { fRemoteMinors[i] = -1; found = true; break; }
+            }
+            IOLockUnlock(fLock);
+            if (!found) { a->scalarOutput[0] = (uint64_t)EBADF; return kIOReturnSuccess; }
+            int err = EIO;
+            const OSSymbol *fn = OSSymbol::withCStringNoCopy("xgDrmClose");
+            IOReturn r = res->callPlatformFunction(fn, false, (void *)(uintptr_t)minor,
+                                                   (void *)(intptr_t)fOwnerPid, nullptr, &err);
+            if (fn) fn->release();
+            a->scalarOutput[0] = (uint64_t)err;
+            return r;
+        }
+        return kIOReturnBadArgument;
     }
 };
 OSDefineMetaClassAndStructors(IOAccelXeGfxDRMClient, IOUserClient)

@@ -1,0 +1,328 @@
+--- /Users/codebh/.gemini/antigravity/brain/e973ca3a-7c85-4240-b88f-84a7eb7b4e07/scratch/libdrm-orig/xf86drm.c	2026-12-07 18:23:47
++++ /Users/codebh/.gemini/antigravity/brain/e973ca3a-7c85-4240-b88f-84a7eb7b4e07/scratch/libdrm-src/xf86drm.c	2026-12-07 18:17:53
+@@ -4883,6 +4883,57 @@
+  * \note Unlike drmGetDevice it does not retrieve the pci device revision field
+  * unless the DRM_DEVICE_GET_PCI_REVISION \p flag is set.
+  */
++#ifdef __APPLE__
++static int drmProcessXeGfxRemotePciDevice(drmDevicePtr *device, int drm_min,
++                                          bool fetch_deviceinfo)
++{
++    char node[32];
++    int node_type = drm_min >= 128 ? DRM_NODE_RENDER : DRM_NODE_PRIMARY;
++    struct drm_pciinfo pinfo;
++    drmDevicePtr dev;
++    char *addr;
++    int fd, err = 0;
++
++    snprintf(node, sizeof(node),
++             node_type == DRM_NODE_RENDER ? "/dev/dri/renderD%d" : "/dev/dri/card%d",
++             drm_min);
++    fd = drmXeGfxOpen(node, O_RDWR | O_CLOEXEC);
++    if (fd < 0)
++        return -errno;
++    if (drmIoctl(fd, DRM_IOCTL_GET_PCIINFO, &pinfo) != 0)
++        err = errno ? errno : EIO;
++    close(fd);
++    drmXeGfxReapClosed();
++    if (err != 0)
++        return -err;
++
++    dev = drmDeviceAlloc(node_type, node, sizeof(drmPciBusInfo),
++                         sizeof(drmPciDeviceInfo), &addr);
++    if (!dev)
++        return -ENOMEM;
++
++    dev->bustype = DRM_BUS_PCI;
++    dev->businfo.pci = (drmPciBusInfoPtr)addr;
++    dev->businfo.pci->domain = pinfo.domain;
++    dev->businfo.pci->bus = pinfo.bus;
++    dev->businfo.pci->dev = pinfo.dev;
++    dev->businfo.pci->func = pinfo.func;
++
++    if (fetch_deviceinfo) {
++        addr += sizeof(drmPciBusInfo);
++        dev->deviceinfo.pci = (drmPciDeviceInfoPtr)addr;
++        dev->deviceinfo.pci->vendor_id = pinfo.vendor_id;
++        dev->deviceinfo.pci->device_id = pinfo.device_id;
++        dev->deviceinfo.pci->revision_id = pinfo.revision_id;
++        dev->deviceinfo.pci->subvendor_id = pinfo.subvendor_id;
++        dev->deviceinfo.pci->subdevice_id = pinfo.subdevice_id;
++    }
++
++    *device = dev;
++    return 0;
++}
++#endif
++
+ drm_public int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+ {
+     struct stat sbuf;
+@@ -4890,6 +4941,14 @@
+     if (fd == -1)
+         return -EINVAL;
+ 
++#ifdef __APPLE__
++    {
++        int drm_min = drmXeGfxRemoteDrmMinor(fd);
++        if (drm_min >= 0)
++            return drmProcessXeGfxRemotePciDevice(device, drm_min, true);
++    }
++#endif
++
+     if (fstat(fd, &sbuf))
+         return -errno;
+ 
+@@ -4942,8 +5001,25 @@
+         return -EINVAL;
+ 
+     sysdir = opendir(DRM_DIR_NAME);
+-    if (!sysdir)
++    if (!sysdir) {
++#ifdef __APPLE__
++        if (errno == EPERM || errno == EACCES) {
++            if (drmProcessXeGfxRemotePciDevice(&device, 128, devices != NULL) == 0) {
++                if (devices != NULL) {
++                    if (max_devices > 0) {
++                        devices[0] = device;
++                        return 1;
++                    }
++                    drmFreeDevice(&device);
++                    return 0;
++                }
++                drmFreeDevice(&device);
++                return 1;
++            }
++        }
++#endif
+         return -errno;
++    }
+ 
+     i = 0;
+     while ((dent = readdir(sysdir))) {
+--- /Users/codebh/.gemini/antigravity/brain/e973ca3a-7c85-4240-b88f-84a7eb7b4e07/scratch/libdrm-orig/xf86drm_xegfx.h	2026-12-07 18:23:47
++++ /Users/codebh/.gemini/antigravity/brain/e973ca3a-7c85-4240-b88f-84a7eb7b4e07/scratch/libdrm-src/xf86drm_xegfx.h	2026-12-07 18:17:08
+@@ -11,5 +11,7 @@
+ /* ioctl(2), or the XeGfxAccel user client for a read-only node; open(2) with that read-only fallback */
+ int drmXeGfxRawIoctl(int fd, unsigned long request, void *arg);
+ int drmXeGfxOpen(const char *path, int flags);
++int drmXeGfxRemoteDrmMinor(int fd);
++void drmXeGfxReapClosed(void);
+ #endif
+ #endif
+--- /Users/codebh/.gemini/antigravity/brain/e973ca3a-7c85-4240-b88f-84a7eb7b4e07/scratch/libdrm-orig/xf86drm_xegfx.c	2026-12-07 18:23:47
++++ /Users/codebh/.gemini/antigravity/brain/e973ca3a-7c85-4240-b88f-84a7eb7b4e07/scratch/libdrm-src/xf86drm_xegfx.c	2026-12-07 18:17:08
+@@ -16,6 +16,7 @@
+ #include <fcntl.h>
+ #include <pthread.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <sys/ioctl.h>
+ #include <sys/stat.h>
+@@ -69,6 +70,17 @@
+ static io_connect_t xg_conn;
+ static pthread_once_t xg_conn_once = PTHREAD_ONCE_INIT;
+ 
++struct xg_rfd {
++    int fd;
++    dev_t dev;
++    ino_t ino;
++    int remote_minor;
++    int drm_minor;
++};
++static struct xg_rfd *xg_rfd_tab;
++static int xg_rfd_n, xg_rfd_cap;
++static pthread_mutex_t xg_rfd_lock = PTHREAD_MUTEX_INITIALIZER;
++
+ static void conn_open(void)
+ {
+     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+@@ -80,11 +92,148 @@
+     }
+ }
+ 
+-static int remote_minor(int fd)
++static int remote_open(int drm_minor, int *minor_out)
+ {
++    uint64_t in = (uint64_t)(uint32_t)drm_minor;
++    uint64_t out[2] = { 0, 0 };
++    uint32_t n = 2;
++
++    pthread_once(&xg_conn_once, conn_open);
++    if (!xg_conn) {
++        errno = EPERM;
++        return -1;
++    }
++    if (IOConnectCallScalarMethod(xg_conn, 2, &in, 1, out, &n) != KERN_SUCCESS || n < 2) {
++        errno = EIO;
++        return -1;
++    }
++    if (out[0] != 0) {
++        errno = (int)out[0];
++        return -1;
++    }
++    *minor_out = (int)(uint32_t)out[1];
++    return 0;
++}
++
++static void remote_close(int minor)
++{
++    uint64_t in = (uint64_t)(uint32_t)minor, out = 0;
++    uint32_t n = 1;
++
++    if (xg_conn)
++        IOConnectCallScalarMethod(xg_conn, 3, &in, 1, &out, &n);
++}
++
++static int rfd_still_ours(const struct xg_rfd *e)
++{
+     struct stat st;
+-    int fl = fcntl(fd, F_GETFL);
+ 
++    return fstat(e->fd, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_dev == e->dev && st.st_ino == e->ino;
++}
++
++static void rfd_drop(int i)
++{
++    int minor = xg_rfd_tab[i].remote_minor;
++
++    xg_rfd_tab[i] = xg_rfd_tab[--xg_rfd_n];
++    remote_close(minor);
++}
++
++static int new_rfd(int drm_minor)
++{
++    struct xg_rfd e = { .drm_minor = drm_minor };
++    struct stat st;
++    int p[2], rminor = -1;
++
++    if (remote_open(drm_minor, &rminor) != 0)
++        return -1;
++    if (pipe(p) != 0) {
++        int saved = errno;
++        remote_close(rminor);
++        errno = saved;
++        return -1;
++    }
++    close(p[1]);
++    fcntl(p[0], F_SETFD, FD_CLOEXEC);
++    if (fstat(p[0], &st) != 0) {
++        int saved = errno;
++        close(p[0]);
++        remote_close(rminor);
++        errno = saved;
++        return -1;
++    }
++    e.fd = p[0];
++    e.dev = st.st_dev;
++    e.ino = st.st_ino;
++    e.remote_minor = rminor;
++
++    pthread_mutex_lock(&xg_rfd_lock);
++    for (int i = xg_rfd_n - 1; i >= 0; i--)
++        if (!rfd_still_ours(&xg_rfd_tab[i]))
++            rfd_drop(i);
++    if (xg_rfd_n == xg_rfd_cap) {
++        int cap = xg_rfd_cap ? 2 * xg_rfd_cap : 16;
++        struct xg_rfd *t = realloc(xg_rfd_tab, cap * sizeof(*t));
++        if (t == NULL) {
++            pthread_mutex_unlock(&xg_rfd_lock);
++            close(p[0]);
++            remote_close(rminor);
++            errno = ENOMEM;
++            return -1;
++        }
++        xg_rfd_tab = t;
++        xg_rfd_cap = cap;
++    }
++    xg_rfd_tab[xg_rfd_n++] = e;
++    pthread_mutex_unlock(&xg_rfd_lock);
++    return e.fd;
++}
++
++static int lookup_rfd(int fd, int *rminor_out, int *drm_minor_out)
++{
++    int found = 0;
++
++    pthread_mutex_lock(&xg_rfd_lock);
++    for (int i = 0; i < xg_rfd_n; i++) {
++        if (xg_rfd_tab[i].fd == fd) {
++            if (rfd_still_ours(&xg_rfd_tab[i])) {
++                if (rminor_out) *rminor_out = xg_rfd_tab[i].remote_minor;
++                if (drm_minor_out) *drm_minor_out = xg_rfd_tab[i].drm_minor;
++                found = 1;
++            } else {
++                rfd_drop(i);
++            }
++            break;
++        }
++    }
++    pthread_mutex_unlock(&xg_rfd_lock);
++    return found;
++}
++
++int drmXeGfxRemoteDrmMinor(int fd)
++{
++    int drm_minor = -1;
++
++    return lookup_rfd(fd, NULL, &drm_minor) ? drm_minor : -1;
++}
++
++void drmXeGfxReapClosed(void)
++{
++    pthread_mutex_lock(&xg_rfd_lock);
++    for (int i = xg_rfd_n - 1; i >= 0; i--)
++        if (!rfd_still_ours(&xg_rfd_tab[i]))
++            rfd_drop(i);
++    pthread_mutex_unlock(&xg_rfd_lock);
++}
++
++static int remote_minor(int fd)
++{
++    struct stat st;
++    int fl, rminor = -1;
++
++    if (lookup_rfd(fd, &rminor, NULL))
++        return rminor;
++    fl = fcntl(fd, F_GETFL);
+     if (fl == -1 || (fl & O_ACCMODE) != O_RDONLY || fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode))
+         return -1;
+     if ((st.st_rdev & XG_FD_INST_FLAG) == 0)
+@@ -127,13 +276,20 @@
+     return ret;
+ }
+ 
+-/* open(2), falling back to read-only where a sandbox refuses write access (WindowServer) */
++/* open(2), falling back to read-only (WindowServer) and IOKit 'XGDR' remote open (App Sandbox) */
+ drm_public int drmXeGfxOpen(const char *path, int flags)
+ {
+     int fd = open(path, flags);
+ 
+     if (fd < 0 && (errno == EPERM || errno == EACCES) && (flags & O_ACCMODE) == O_RDWR)
+         fd = open(path, (flags & ~O_ACCMODE) | O_RDONLY);
++    if (fd < 0 && (errno == EPERM || errno == EACCES) && path != NULL) {
++        int drm_minor = -1;
++        if (sscanf(path, "/dev/dri/renderD%d", &drm_minor) != 1 &&
++            sscanf(path, "/dev/dri/card%d", &drm_minor) != 1)
++            return -1;
++        return new_rfd(drm_minor);
++    }
+     return fd;
+ }
+ 
+@@ -224,8 +380,13 @@
+ static int same_file(int a, int b)
+ {
+     struct stat sa, sb;
++    int ra = -1, rb = -1;
+ 
+-    return a == b || (fstat(a, &sa) == 0 && fstat(b, &sb) == 0 && sa.st_rdev == sb.st_rdev);
++    if (a == b)
++        return 1;
++    if (lookup_rfd(a, &ra, NULL) && lookup_rfd(b, &rb, NULL))
++        return ra == rb;
++    return fstat(a, &sa) == 0 && fstat(b, &sb) == 0 && sa.st_rdev == sb.st_rdev;
+ }
+ 
+ static int syncobj_new(int drm_fd, uint32_t *h)
