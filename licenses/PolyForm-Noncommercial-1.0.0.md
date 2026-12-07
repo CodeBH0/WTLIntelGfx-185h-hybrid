@@ -1,3 +1,5 @@
+> **中文说明**：本文件为本仓库部分上游组件（来自 NullMoth `gpu-port`）所遵循的 **PolyForm Noncommercial License 1.0.0** 非商业许可证正文。为保持法律效力，以下保留官方英文原文。
+
 # PolyForm Noncommercial License 1.0.0
 
 <https://polyformproject.org/licenses/noncommercial/1.0.0>

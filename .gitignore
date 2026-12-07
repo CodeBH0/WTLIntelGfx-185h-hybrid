@@ -1,2 +1,5 @@
 out/
 shim/fbsd/
+RELEASE.md
+.DS_Store
+.harness-work/

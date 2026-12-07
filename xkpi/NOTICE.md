@@ -1,30 +1,29 @@
-# xkpi
+# `xkpi` 与 `userland` 第三方源码及许可证说明
 
-Overlay for the XeGfx build (`XEGFX_OVERLAY`, see `harness/score.py`): replacements for drm-kmod files
-that are GPL-only, so the kext contains no GPL-only code (Legion I-097), and LinuxKPI fixes not yet in FreeBSD.
+本目录（`xkpi/`）为 `XeGfx.kext` 构建时的覆盖层（`XEGFX_OVERLAY`），用于替换 `drm-kmod` 中仅限 GPL 的文件以及合入尚未进入 FreeBSD 上游的 LinuxKPI 修复。
 
-| Path | Origin | Licence |
+## `xkpi/` 覆盖文件来源
+
+| 路径 | 来源与改动说明 | 许可证 |
 |---|---|---|
-| `include/linux/dma-buf.h`, `dma-fence-unwrap.h`, `sync_file.h`, `src/dmabuf/nmx_dma_buf.c`, `nmx_dma_fence_unwrap.c` | NullMoth, nvidia-macos-driver commit bf2dee3, `gpu-port/xkpi/override/` (audited: Hackintosh `research/repository-audits/nullmoth-gpu-port.md`) | PolyForm Noncommercial 1.0.0 |
-| `include/uapi/linux/sync_file.h` | Linux v6.14 | GPL-1.0+ WITH Linux-syscall-note (interface header) |
-| `include/drm/drm_format_helper.h` | written for this fork | MIT |
-| `exclude.txt` | written for this fork | MIT |
-| `src/lkpi/linux_schedule.c` | FreeBSD `sys/compat/linuxkpi/common/src/linux_schedule.c` (freebsd-src d2145e9) with one change: `woken_wake_function` sets `TASK_WAKING` under the channel lock, so a wake between a waiter's condition check and `schedule_timeout()` is not lost (GuC replies timed out). The bug and fix were found by [VedCloud/Meteor-Lake-Xe-LPG-Metal-Graphics](https://github.com/VedCloud/Meteor-Lake-Xe-LPG-Metal-Graphics) (ROADMAP Phase 4, `override/src/linux_schedule.c`) | BSD-2-Clause, as the FreeBSD file |
-| `src/lkpi/linux_page.c` | FreeBSD `sys/compat/linuxkpi/common/src/linux_page.c` (freebsd-src d2145e9) with `vmap()`, `linuxkpi_vmap_pfn()` and `vunmap()` rewritten to map through XeGfx's `xg_vm_vmap_pa()` at an address IOKit picks, since kva_alloc + pmap_qenter cannot overlay pages on Tahoe (Legion N-221) | BSD-2-Clause, as the FreeBSD file |
-| `src/i915/intel_breadcrumbs.c` | drm-kmod `drivers/gpu/drm/i915/gt/intel_breadcrumbs.c` with two changes: its local includes say `gt/` because the file builds from here, and `signal_irq_work()` reads the next signaler before the loop body can drop the last reference to the current one. That is the upstream patch "drm/i915/gt: Fix ce use-after-free in signal_irq_work()" by Wentao Liang (linux-kernel, 2026-09-16), written with FreeBSD LinuxKPI's RCU list macros; [VedCloud/Meteor-Lake-Xe-LPG-Metal-Graphics](https://github.com/VedCloud/Meteor-Lake-Xe-LPG-Metal-Graphics) hit this use-after-free on Meteor Lake | MIT, as the i915 file |
-| `src/i915/xg_i915_exec.c` | written for this fork: the XeGfx stage 4 GT check, the stage 5 per-engine request and the stage 6 store-dword check | MIT |
-| `src/i915/xg_i915_map.c` | written for this fork: GEM mapping through ioctls, with the struct layout and ioctl numbers of NullMoth's Darwin libdrm patch so that patch works unchanged (an interface, no code taken) | MIT |
-| `src/i915/xg_drm_sync.c`, `xg_drm_sync.h` | written for this fork: a GEM object's implicit fences to and from a syncobj, following Linux's dma-buf sync_file export and import, and `DRM_IOCTL_GET_PCIINFO` | MIT |
-| `src/i915/intel_display_device.c` | drm-kmod `drivers/gpu/drm/i915/display/intel_display_device.c` with its own headers written as `display/` and one addition: the tunable `compat.linuxkpi.i915_xegfx_no_display` (default 1) sends the probe down i915's no-display path, because `disable_display` still sets up every connector (Legion N-223) | MIT, as the i915 file |
-| `src/drm/xg_drm_nohelpers.c` | written for this fork: HDCP and writeback helpers answering "not supported" (drm-kmod's are GPL-only and excluded) | MIT |
-| `src/i915/i915_gem_stolen.c` | drm-kmod `drivers/gpu/drm/i915/gem/i915_gem_stolen.c` with its own header include written as `gem/`, and `xg_stolen_start()`: the stolen allocator starts after the firmware's console image when pipe A was lit at probe. The lesson came from VedCloud's port and kitsuneislife/nmx-intel | MIT, as the i915 file |
+| `include/linux/dma-buf.h`、`dma-fence-unwrap.h`、`sync_file.h`、`src/dmabuf/nmx_dma_buf.c`、`nmx_dma_fence_unwrap.c` | NullMoth `nvidia-macos-driver` 提交 `bf2dee3`（`gpu-port/xkpi/override/`） | PolyForm Noncommercial 1.0.0 |
+| `include/uapi/linux/sync_file.h` | Linux v6.14 接口头文件 | GPL-1.0+ WITH Linux-syscall-note |
+| `include/drm/drm_format_helper.h`、`exclude.txt` | 本分支/上游 WTLIntelGfx 编写 | MIT |
+| `src/lkpi/linux_schedule.c` | FreeBSD `linux_schedule.c`（`d2145e9`），修复 `woken_wake_function` 丢失唤醒导致 GuC 响应超时（参考 VedCloud/Meteor-Lake-Xe-LPG-Metal-Graphics） | BSD-2-Clause |
+| `src/lkpi/linux_page.c` | FreeBSD `linux_page.c`（`d2145e9`），将 `vmap`/`linuxkpi_vmap_pfn`/`vunmap` 改写为经 `xg_vm_vmap_pa()` 由 IOKit 映射 | BSD-2-Clause |
+| `src/i915/intel_breadcrumbs.c` | `drm-kmod` `intel_breadcrumbs.c`，合入 `signal_irq_work()` UAF 修复 | MIT |
+| `src/i915/xg_i915_exec.c`、`xg_i915_map.c`、`xg_drm_sync.c`、`xg_drm_sync.h` | 上游 WTLIntelGfx 编写（stage 4–6 验证、GEM ioctl 映射、隐式 fence 同步与 `DRM_IOCTL_GET_PCIINFO`） | MIT |
+| `src/i915/intel_display_device.c` | `drm-kmod` `intel_display_device.c`，新增 `compat.linuxkpi.i915_xegfx_no_display` 开关 | MIT |
+| `src/drm/xg_drm_nohelpers.c` | 上游 WTLIntelGfx 编写（替换 GPL-only 的 HDCP/writeback 桩函数） | MIT |
+| `src/i915/i915_gem_stolen.c` | `drm-kmod` `i915_gem_stolen.c`，新增 `xg_stolen_start()` 避让 BIOS GOP 控制台显存 | MIT |
 
-# userland
+## `userland/` 补丁与脚本来源
 
-| Path | Origin | Licence |
+| 路径 | 来源与改动说明 | 许可证 |
 |---|---|---|
-| `patches/mesa-macos.patch`, `patches/libdrm-macos.patch`, `tools/vkprobe.c`, `drmlist.c`, `fill.comp` | NullMoth, nvidia-macos-driver commit bf2dee3, `gpu-port/` (audited) | PolyForm Noncommercial 1.0.0 |
-| `scripts/`, `BUILD.md`, `*.ini` | written for this fork | BSD 2-Clause |
-| `patches/libdrm-xegfx.patch`, `patches/mesa-xegfx.patch` | written for this fork, applied after NullMoth's two patches: dma-buf and sync_file stand-ins in libdrm, Mesa ioctls and GEM mapping through libdrm | MIT |
+| `patches/mesa-macos.patch`、`patches/libdrm-macos.patch`、`tools/vkprobe.c`、`drmlist.c`、`fill.comp` | NullMoth `nvidia-macos-driver` 提交 `bf2dee3`（`gpu-port/`） | PolyForm Noncommercial 1.0.0 |
+| `scripts/`、`BUILD.md`、`*.ini` | 本分支/上游 WTLIntelGfx 编写 | BSD-2-Clause |
+| `patches/libdrm-xegfx.patch`、`patches/mesa-xegfx.patch` | 上游 WTLIntelGfx 编写（dma-buf / sync_file 占位 fd 与 libdrm ioctl/mmap 适配） | MIT |
+| `patches/libdrm-xegfx-sandbox.patch` | 本 185H 个人分支编写（App Sandbox 沙盒下经 `'XGDR'` 远程打开 `renderD128`） | MIT |
 
-Upstream sources the scripts fetch: [Mesa](https://gitlab.freedesktop.org/mesa/mesa) bffd919 (MIT) and [libdrm](https://gitlab.freedesktop.org/mesa/drm) b97cbde (MIT).
+上游拉取源码：[Mesa](https://gitlab.freedesktop.org/mesa/mesa) `bffd919`（MIT）、[libdrm](https://gitlab.freedesktop.org/mesa/drm) `b97cbde`（MIT）。
