@@ -35,8 +35,11 @@ extern int ml_at_interrupt_context(void);
 
 /* interrupts-off watchdog slots (xg_kern.c); the kext's checker panics on one held too long (I-116) */
 #define XG_IRQOFF_CPUS	64
-struct xg_irqoff { volatile unsigned long long t0; volatile unsigned long pc; volatile int what; };
+struct xg_irqoff { volatile unsigned long long t0; volatile unsigned long pc; volatile int what; volatile int depth; };
 extern struct xg_irqoff xg_irqoff[XG_IRQOFF_CPUS];
+extern unsigned long long xg_irqoff_max_us;
+extern int xg_irqoff_max_what;
+extern unsigned int xg_irqoff_leak_cnt;
 void xg_irqoff_mark(int what, const void *pc);
 void xg_irqoff_clear(void);
 extern void IODelay(unsigned int microseconds);

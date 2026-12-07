@@ -89,21 +89,30 @@ u_int cpu_vendor_id;
 uint64_t tsc_freq;
 
 /* raw spin locks with interrupts off: usable from interrupt context and without a curthread shadow */
-static int
+static noinline int
 xg_sched_spin_lock(volatile u_int *l)
 {
+	struct xg_spin s = { 0, 0, 0 };
 	int en = ml_set_interrupts_enabled(0);
 
-	while (!atomic_cmpset_acq_int(l, 0, 1))
+	xg_irqoff_mark(3, __builtin_return_address(0));
+	while (!atomic_cmpset_acq_int(l, 0, 1)) {
 		cpu_spinwait();
+		xg_spin_note(&s, "xg_sched_spin", NULL, __FILE__, __LINE__, (unsigned long)__builtin_return_address(0));
+	}
 	return (en);
 }
 
-static void
+static noinline void
 xg_sched_spin_unlock(volatile u_int *l, int en)
 {
+	int c = cpu_number();
+
 	atomic_store_rel_int(l, 0);
+	xg_irqoff_clear();
 	ml_set_interrupts_enabled(en);
+	if (c < XG_IRQOFF_CPUS && xg_irqoff[c].depth == 0 && !ml_get_interrupts_enabled() && !ml_at_interrupt_context())
+		xg_irqoff_leak_cnt++;
 }
 
 /* ---- CPUID ---- */
@@ -673,6 +682,34 @@ xg_sched_ck_scan(struct ck_epoch *global, struct ck_epoch_record *cr, unsigned i
 	return (NULL);
 }
 
+extern volatile unsigned int xg_tdlock_unlocks;
+unsigned int xg_rcu_yields;
+
+/*
+ * I-116 fix: linux_synchronize_rcu() holds thread_lock(curthread) (IF=0, global xg_thread_lock_mtx) across
+ * ck_epoch_synchronize_wait(). When the blocking RCU reader is on another CPU, linux_synchronize_rcu_cb() calls
+ * sched_bind(), which on XNU cannot migrate the thread or drop thread_lock -- causing CPU A to spin forever with
+ * interrupts off while CPU B waits for CPU A in mp_rv_action() (21 of 22 responses). If cb did not drop
+ * xg_thread_lock_mtx, drop it here, sleep 1 tick with interrupts enabled, and reacquire it.
+ */
+static void
+xg_ck_wait_cb(ck_epoch_wait_cb_t *cb, struct ck_epoch *global, struct ck_epoch_record *cr, void *ct)
+{
+	struct thread *td = curthread;
+	bool held = (td->td_lock == &xg_thread_lock_mtx &&
+	    (xg_thread_lock_mtx.mtx_lock & ~MTX_FLAGMASK) == (uintptr_t)td);
+	unsigned int gen = xg_tdlock_unlocks;
+
+	if (cb != NULL)
+		cb(global, cr, ct);
+	if (held && xg_tdlock_unlocks == gen) {
+		xg_rcu_yields++;
+		thread_unlock(td);
+		pause("rcuw", 1);
+		thread_lock(td);
+	}
+}
+
 void
 ck_epoch_synchronize_wait(struct ck_epoch *global, ck_epoch_wait_cb_t *cb, void *ct)
 {
@@ -692,16 +729,14 @@ ck_epoch_synchronize_wait(struct ck_epoch *global, ck_epoch_wait_cb_t *cb, void 
 			ck_pr_stall();
 			e_d = ck_pr_load_uint(&global->epoch);
 			if (e_d == delta) {
-				if (cb != NULL)
-					cb(global, cr, ct);
+				xg_ck_wait_cb(cb, global, cr, ct);
 				continue;
 			}
 			/* another writer moved the epoch: maybe our grace period already passed */
 			delta = e_d;
 			if ((goal > epoch) & (delta >= goal))
 				goto leave;
-			if (cb != NULL)
-				cb(global, cr, ct);
+			xg_ck_wait_cb(cb, global, cr, ct);
 			cr = NULL;
 		}
 		if (!active)

@@ -279,6 +279,10 @@ __mtx_trylock_spin_flags(volatile uintptr_t *c, int opts, const char *file, int 
 	return (0);
 }
 
+/* the thread lock: one spin mutex for every thread shadow (xg_kern.c points td_lock here) */
+struct mtx xg_thread_lock_mtx;
+volatile unsigned int xg_tdlock_unlocks;
+
 void
 __mtx_unlock_spin_flags(volatile uintptr_t *c, int opts, const char *file, int line)
 {
@@ -286,8 +290,11 @@ __mtx_unlock_spin_flags(volatile uintptr_t *c, int opts, const char *file, int l
 
 	if (m->mtx_recurse != 0)
 		m->mtx_recurse--;
-	else
+	else {
+		if (c == &xg_thread_lock_mtx.mtx_lock)
+			xg_tdlock_unlocks++;
 		atomic_store_rel_ptr(c, MTX_UNOWNED);
+	}
 	spinlock_exit();
 }
 
@@ -295,9 +302,6 @@ void
 __mtx_assert(const volatile uintptr_t *c, int what, const char *file, int line)
 {
 }
-
-/* the thread lock: one spin mutex for every thread shadow (xg_kern.c points td_lock here) */
-struct mtx xg_thread_lock_mtx;
 
 void
 thread_lock_flags_(struct thread *td, int opts, const char *file, int line)

@@ -41,8 +41,12 @@ static lwpid_t xg_next_tid = 100000;
 static void
 xg_spin_lock(volatile u_int *l)
 {
-	while (!atomic_cmpset_acq_int(l, 0, 1))
+	struct xg_spin s = { 0, 0, 0 };
+
+	while (!atomic_cmpset_acq_int(l, 0, 1)) {
 		cpu_spinwait();
+		xg_spin_note(&s, "xg_kern_spin", NULL, __FILE__, __LINE__, (unsigned long)__builtin_return_address(0));
+	}
 }
 
 static void
@@ -89,6 +93,7 @@ xg_curthread(void)
 	td->td_priority = PUSER;
 	strlcpy(td->td_name, "xnu", sizeof(td->td_name));
 	en = ml_set_interrupts_enabled(0);
+	xg_irqoff_mark(4, __builtin_return_address(0));
 	xg_spin_lock(&xg_td_lock);
 	for (u_int i = 0; i < XG_TD_SLOTS; i++) {
 		u_int s = (h + i) % XG_TD_SLOTS;
@@ -106,6 +111,7 @@ xg_curthread(void)
 			panic("xegfx: thread shadow table full");
 	}
 	xg_spin_unlock(&xg_td_lock);
+	xg_irqoff_clear();
 	ml_set_interrupts_enabled(en);
 	xg_sched_td_register(td);	/* tid lookup (tdfind) and proc0's thread list */
 	return (td);
@@ -180,6 +186,9 @@ critical_exit_KBI(void)
 
 /* per CPU: since when and from where interrupts are off in a spin section or the interrupt filter (I-116 watchdog) */
 struct xg_irqoff xg_irqoff[XG_IRQOFF_CPUS];
+unsigned long long xg_irqoff_max_us;
+int xg_irqoff_max_what;
+unsigned int xg_irqoff_leak_cnt;
 
 void
 xg_irqoff_mark(int what, const void *pc)
@@ -187,9 +196,11 @@ xg_irqoff_mark(int what, const void *pc)
 	int c = cpu_number();
 
 	if (c < XG_IRQOFF_CPUS) {
-		xg_irqoff[c].pc = (uintptr_t)pc;
-		xg_irqoff[c].what = what;
-		xg_irqoff[c].t0 = mach_absolute_time();
+		if (xg_irqoff[c].depth++ == 0) {
+			xg_irqoff[c].pc = (uintptr_t)pc;
+			xg_irqoff[c].what = what;
+			xg_irqoff[c].t0 = mach_absolute_time();
+		}
 	}
 }
 
@@ -198,8 +209,24 @@ xg_irqoff_clear(void)
 {
 	int c = cpu_number();
 
-	if (c < XG_IRQOFF_CPUS)
-		xg_irqoff[c].t0 = 0;
+	if (c < XG_IRQOFF_CPUS) {
+		if (xg_irqoff[c].depth > 0 && --xg_irqoff[c].depth == 0) {
+			unsigned long long t0 = xg_irqoff[c].t0;
+			int w = xg_irqoff[c].what;
+			xg_irqoff[c].t0 = 0;
+			if (t0 != 0) {
+				unsigned long long now = mach_absolute_time(), ns, us;
+				if (now > t0) {
+					absolutetime_to_nanoseconds(now - t0, &ns);
+					us = ns / 1000;
+					if (us > xg_irqoff_max_us) {
+						xg_irqoff_max_us = us;
+						xg_irqoff_max_what = w;
+					}
+				}
+			}
+		}
+	}
 }
 
 void
@@ -221,8 +248,11 @@ spinlock_exit(void)
 
 	critical_exit_KBI();
 	if (--td->td_md.md_spinlock_count == 0) {
+		int c = cpu_number();
 		xg_irqoff_clear();
 		ml_set_interrupts_enabled((int)td->td_md.md_saved_flags);
+		if (c < XG_IRQOFF_CPUS && xg_irqoff[c].depth == 0 && !ml_get_interrupts_enabled() && !ml_at_interrupt_context())
+			xg_irqoff_leak_cnt++;
 	}
 }
 

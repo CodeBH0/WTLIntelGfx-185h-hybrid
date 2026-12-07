@@ -39,8 +39,12 @@ int xg_progress;	/* last breadcrumb a running stage reached; the guard journals 
 extern unsigned int xg_pci_irqs;
 extern "C" unsigned int xg_pci_handled;
 extern "C" {
-struct xg_irqoff { volatile unsigned long long t0; volatile unsigned long pc; volatile int what; };
+struct xg_irqoff { volatile unsigned long long t0; volatile unsigned long pc; volatile int what; volatile int depth; };
 extern struct xg_irqoff xg_irqoff[64];
+extern unsigned long long xg_irqoff_max_us;
+extern int xg_irqoff_max_what;
+extern unsigned int xg_irqoff_leak_cnt;
+extern unsigned int xg_rcu_yields;
 extern int xg_spin_panic;
 }
 static thread_call_t gIrqoffCall;
@@ -61,10 +65,15 @@ xg_irqoff_check(thread_call_param_t, thread_call_param_t)
 		if (t0 == 0 || t0 > now)
 			continue;
 		absolutetime_to_nanoseconds(now - t0, &ns);
-		if (ns > 100000000ull && xg_spin_panic)
-			panic("xegfx: cpu %d has had interrupts off for %llu ms in %s, pc %#lx (XeGfx base %#lx, offset %#lx)",
-			    c, ns / 1000000, xg_irqoff[c].what == 2 ? "the interrupt filter" : "a spin section",
+		if (ns > 100000000ull && xg_spin_panic) {
+			const char *wn = xg_irqoff[c].what == 1 ? "spinlock_enter" :
+			    xg_irqoff[c].what == 2 ? "interrupt_filter" :
+			    xg_irqoff[c].what == 3 ? "xg_sched_spin_lock" :
+			    xg_irqoff[c].what == 4 ? "xg_curthread" : "unknown";
+			panic("xegfx: cpu %d has had interrupts off for %llu ms in %s (w=%d d=%d), pc %#lx (XeGfx base %#lx, offset %#lx)",
+			    c, ns / 1000000, wn, xg_irqoff[c].what, xg_irqoff[c].depth,
 			    xg_irqoff[c].pc, (unsigned long)gKextBase, xg_irqoff[c].pc - (unsigned long)gKextBase);
+		}
 	}
 	uint64_t dl;
 	clock_interval_to_deadline(20, NSEC_PER_MSEC, &dl);
@@ -731,10 +740,11 @@ xegfx_trace_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 static int
 xegfx_spin_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-	char b[120];
+	char b[192];
 
-	snprintf(b, sizeof(b), "max_us %llu long %u panic %d irqs %u handled %u", xg_spin_max_us, xg_spin_long, xg_spin_panic,
-	    xg_pci_irqs, xg_pci_handled);
+	snprintf(b, sizeof(b), "max_us %llu long %u panic %d irqs %u handled %u irqoff_us %llu w %d leak %u rcuy %u",
+	    xg_spin_max_us, xg_spin_long, xg_spin_panic, xg_pci_irqs, xg_pci_handled,
+	    xg_irqoff_max_us, xg_irqoff_max_what, xg_irqoff_leak_cnt, xg_rcu_yields);
 	return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_spin, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_spin_sysctl, "A",
