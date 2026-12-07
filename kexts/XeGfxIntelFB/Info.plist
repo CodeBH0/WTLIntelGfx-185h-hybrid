@@ -13,9 +13,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.10</string>
+	<string>0.14</string>
 	<key>CFBundleVersion</key>
-	<string>0.10</string>
+	<string>0.14</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>XeGfxIntelFramebuffer</key>
@@ -29,11 +29,24 @@
 			<key>IONameMatch</key>
 			<string>display</string>
 			<key>IOPCIMatch</key>
-			<string>0x7d678086</string>
+			<string>0x7d558086 0x7d678086</string>
 			<key>IOProbeScore</key>
 			<integer>20001</integer>
 			<key>IOProviderClass</key>
 			<string>IOPCIDevice</string>
+		</dict>
+		<key>XeGfxBacklight</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.watchthelight.XeGfxIntelFB</string>
+			<key>IOClass</key>
+			<string>XeGfxBacklight</string>
+			<key>IOProviderClass</key>
+			<string>IOACPIPlatformDevice</string>
+			<key>IONameMatch</key>
+			<string>APP0002</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
 		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
