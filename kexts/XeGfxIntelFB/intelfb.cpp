@@ -5,11 +5,24 @@
 #include <IOKit/ndrvsupport/IONDRVFramebuffer.h>
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
 #include <IOKit/graphics/IODisplay.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
+#ifndef detailedTimingModeID
+#define detailedTimingModeID __reservedA[0]
+#endif
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOUserClient.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSString.h>
 #include "../xegfx_boot.h"
+#include "xifb_mtl_mode.h"
+#include "xifb_mtl_scanout.h"
 #include <sys/sysctl.h>
+#include <sys/vnode.h>
+#include <sys/uio.h>
+#include <sys/fcntl.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <mach/mach_time.h>
 #include <kern/thread_call.h>
@@ -72,7 +85,7 @@ static void xifbGuardClear()
 // kmutil places a kext in a kernel collection only with a _kmod_info symbol (Xcode generates it; this build does not)
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.14", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.24", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
 
@@ -84,25 +97,28 @@ extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS;
 static volatile uint32_t *gRegs;
 static uint32_t xr(uint32_t o) { return gRegs[o / 4]; }
 static void xw(uint32_t o, uint32_t v) { gRegs[o / 4] = v; }
-static int xifbAux(const uint8_t *tx, int ntx, uint8_t *rx, int nrx)
+static int xifbAux(const uint8_t *tx, int ntx, uint8_t *rx, int nrx, volatile uint32_t *bar = nullptr)
 {
-    for (int i = 0; i < 100 && (xr(XIFB_AUX_CTL) & (1u << 31)); i++) IODelay(100);
-    if (xr(XIFB_AUX_CTL) & (1u << 31)) return -1;
+    if (!bar) bar = gRegs;
+    const auto rd = [bar](uint32_t reg) { return bar[reg / 4]; };
+    const auto wr = [bar](uint32_t reg, uint32_t value) { bar[reg / 4] = value; };
+    for (int i = 0; i < 100 && (rd(XIFB_AUX_CTL) & (1u << 31)); i++) IODelay(100);
+    if (rd(XIFB_AUX_CTL) & (1u << 31)) return -1;
     for (int i = 0; i < ntx; i += 4) {
         uint32_t v = 0;
         for (int j = 0; j < 4 && i + j < ntx; j++) v |= (uint32_t)tx[i + j] << (24 - 8 * j);
-        xw(XIFB_AUX_DATA + i, v);
+        wr(XIFB_AUX_DATA + i, v);
     }
     // send busy, done, irq, timeout/receive error clears, max timeout, size, sync pulses 18 and 32, power request kept
     uint32_t ctl = (1u << 31) | (1u << 30) | (1u << 29) | (1u << 28) | (3u << 26) | (1u << 25) | ((uint32_t)ntx << 20) |
                    ((18u - 1) << 5) | (32u - 1) | (1u << 19);
-    xw(XIFB_AUX_CTL, ctl);
+    wr(XIFB_AUX_CTL, ctl);
     uint32_t st = 0;
-    for (int i = 0; i < 200; i++) { st = xr(XIFB_AUX_CTL); if (!(st & (1u << 31))) break; IODelay(50); }
-    xw(XIFB_AUX_CTL, st | (1u << 30) | (1u << 28) | (1u << 25));
+    for (int i = 0; i < 200; i++) { st = rd(XIFB_AUX_CTL); if (!(st & (1u << 31))) break; IODelay(50); }
+    wr(XIFB_AUX_CTL, st | (1u << 30) | (1u << 28) | (1u << 25));
     if ((st & (1u << 31)) || (st & ((1u << 28) | (1u << 25)))) return -1;
     int n = (st >> 20) & 0x1f; if (n > nrx) n = nrx;
-    for (int i = 0; i < n; i++) rx[i] = (uint8_t)(xr(XIFB_AUX_DATA + (i & ~3)) >> (24 - 8 * (i & 3)));
+    for (int i = 0; i < n; i++) rx[i] = (uint8_t)(rd(XIFB_AUX_DATA + (i & ~3)) >> (24 - 8 * (i & 3)));
     return n;
 }
 // one I2C-over-AUX transfer to the EDID address 0x50, retried while the sink defers
@@ -135,54 +151,271 @@ static bool xifbReadEdid(uint8_t *edid, int *len)
     *len = want;
     return true;
 }
-// pipe A's frame counter over about half a second: the refresh rate the firmware's mode runs at, in 16.16
-static uint32_t xifbMeasureHz()
+// Port A PHY message bus, matching the write/read and reset sequence of ArcPanelC10.hpp.
+static bool xifbC10Byte(uint16_t address, uint8_t &value, bool write = false, volatile uint32_t *bar = nullptr, unsigned slice = 0)
 {
-    const uint32_t fc = 0x70040;
-    uint32_t a = xr(fc), b = a;
-    for (int i = 0; i < 100 && (b = xr(fc)) == a; i++) IODelay(500);
-    if (b == a) return 0;
-    uint64_t t0 = mach_absolute_time(); IOSleep(500);
-    uint32_t c = xr(fc); for (int i = 0; i < 100 && xr(fc) == c; i++) IODelay(100);
-    uint64_t t1 = mach_absolute_time(), ns; absolutetime_to_nanoseconds(t1 - t0, &ns);
-    uint32_t frames = xr(fc) - b;
-    return ns ? (uint32_t)(((uint64_t)frames << 16) * 1000000000ull / ns) : 0;
-}
-// the EDID detailed timing nearest the measured rate, so the reported refresh is the panel's exact one
-// <bootvram> The panel's preferred mode (the first detailed timing of the EDID) in XeGfxAGDC's NVRMTiming layout: tag,
-// pixel clock in Hz, h visible/sync start/sync end/total, v the same, refresh in mHz, h and v sync polarity. Without it
-// AGDC answers CoreDisplay's link query (0x921) with upstream's 2560x1600 165 Hz panel. ThinkBook: 3072x1920 60.000 Hz.
-#define XIFB_TIMING_TAG 0x4b350001u
-static bool xifbEdidTiming(const uint8_t *e, int len, uint32_t t[13])
-{
-    if (len < 128) return false;
-    const uint8_t *d = e + 54;
-    uint32_t clk = (d[0] | d[1] << 8) * 10000u; if (!clk) return false;
-    uint32_t ha = d[2] | (d[4] & 0xf0) << 4, hb = d[3] | (d[4] & 0x0f) << 8, va = d[5] | (d[7] & 0xf0) << 4, vb = d[6] | (d[7] & 0x0f) << 8;
-    uint32_t hso = d[8] | (d[11] & 0xc0) << 2, hsw = d[9] | (d[11] & 0x30) << 4;
-    uint32_t vso = (d[10] >> 4) | (d[11] & 0x0c) << 2, vsw = (d[10] & 15) | (d[11] & 3) << 4;
-    if (!ha || !va || !hb || !vb || !hsw || !vsw) return false;
-    uint64_t tot = (uint64_t)(ha + hb) * (va + vb);
-    t[0] = XIFB_TIMING_TAG; t[1] = clk;
-    t[2] = ha; t[3] = ha + hso; t[4] = ha + hso + hsw; t[5] = ha + hb;
-    t[6] = va; t[7] = va + vso; t[8] = va + vso + vsw; t[9] = va + vb;
-    t[10] = (uint32_t)((uint64_t)clk * 1000 / tot); t[11] = (d[17] >> 1) & 1; t[12] = (d[17] >> 2) & 1;
+    if (!bar) bar = gRegs;
+    const uint32_t command = 0x64040 + 4 * slice, response = 0x64048 + 4 * slice;
+    const auto rd = [bar](uint32_t reg) { return bar[reg / 4]; };
+    const auto wr = [bar](uint32_t reg, uint32_t value) { bar[reg / 4] = value; };
+    constexpr uint32_t pending = 1u << 31, ready = 1u << 31, error = 1u << 15, reset = 1u << 15;
+    for (unsigned i = 0; i < 100 && (rd(command) & pending); ++i) IODelay(10);
+    if (rd(command) & pending) return false;
+    wr(response, ready | error);
+    wr(command, pending | ((write ? 2u : 3u) << 27) | (write ? (uint32_t)value << 16 : 0) | address);
+    for (unsigned i = 0; i < 100 && ((rd(command) & pending) || !(rd(response) & ready)); ++i) IODelay(10);
+    const uint32_t reply = rd(response);
+    const bool complete = !(rd(command) & pending) && (reply & ready);
+    wr(response, ready | error);
+    wr(command, reset);
+    for (unsigned i = 0; i < 100 && (rd(command) & reset); ++i) IODelay(10);
+    if (!complete || (rd(command) & reset) || (reply & error) || ((reply >> 27) & 0xfu) != (write ? 5u : 4u))
+        return false;
+    if (!write) value = static_cast<uint8_t>(reply >> 16);
     return true;
 }
-static uint32_t xifbSnapHz(const uint8_t *e, int len, uint32_t meas)
+
+static const char *xifbC10ReadPll(XifbC10Pll &state)
 {
-    uint32_t best = meas, bd = ~0u;
-    auto dtd = [&](const uint8_t *d) {
-        uint32_t clk = (d[0] | d[1] << 8) * 10000u; if (!clk) return;
-        uint32_t ht = d[2] | (d[4] & 0xf0) << 4, hb = d[3] | (d[4] & 0x0f) << 8;
-        uint32_t vt = d[5] | (d[7] & 0xf0) << 4, vb = d[6] | (d[7] & 0x0f) << 8;
-        uint64_t tot = (uint64_t)(ht + hb) * (vt + vb); if (!tot) return;
-        uint32_t hz = (uint32_t)(((uint64_t)clk << 16) / tot), d0 = hz > meas ? hz - meas : meas - hz;
-        if (d0 < bd) { bd = d0; best = hz; }
+    // Do not take the port out of a low-power state to perform a diagnostic read.
+    if ((xr(0x45504) & 0x4000000bu) || ((xr(0x60800) | xr(0x60900)) & (1u << 31)) ||
+        (xr(0x60840) & 0xe0000000u) || (xr(0x60940) & 0xf0000000u))
+        return "display in PSR or deep sleep";
+
+    constexpr uint32_t timer = 0x640d8, timerMask = 0xffffff;
+    constexpr uint16_t controlReg = 0xc70;
+    constexpr uint8_t access = 1u << 2, update = 1u;
+    const uint32_t savedTimer = xr(timer);
+    xw(timer, (savedTimer & ~timerMask) | 0xa000u);
+    uint8_t control = 0;
+    const bool saved = xifbC10Byte(controlReg, control);
+    const bool changeAccess = saved && !(control & access);
+    uint8_t readControl = (control | access) & ~update;
+    bool ok = saved && (!changeAccess || xifbC10Byte(controlReg, readControl, true));
+    for (unsigned i = 0; ok && i < 20; ++i)
+        ok = xifbC10Byte(static_cast<uint16_t>(0xc00 + i), state.pll[i]);
+    ok = ok && xifbC10Byte(0xc20, state.common) && xifbC10Byte(0xc30, state.tx);
+    if (changeAccess) {
+        control &= ~update;
+        ok = xifbC10Byte(controlReg, control, true) && ok;
+    }
+    xw(timer, savedTimer);
+    return ok ? nullptr : "C10 mailbox read or access restore failed";
+}
+
+// Native DPCD transactions over AUX A, used by discovery and link training.
+static bool xifbDpcdTransfer(volatile uint32_t *bar, uint32_t addr, uint8_t *out, const uint8_t *in, int n)
+{
+    if (!bar || (!out && !in) || n <= 0 || n > 16) return false;
+    uint8_t tx[20] = {
+        static_cast<uint8_t>((in ? 0x80u : 0x90u) | ((addr >> 16) & 0x0fu)),
+        static_cast<uint8_t>(addr >> 8), static_cast<uint8_t>(addr), static_cast<uint8_t>(n - 1)
     };
-    for (int i = 0; i < 4; i++) dtd(e + 54 + 18 * i);
-    if (len >= 256 && e[128] == 0x02) for (int o = e[130]; o >= 4 && o + 18 <= 127; o += 18) dtd(e + 128 + o);
-    return (meas && bd > meas / 50) ? meas : best;    // more than 2 % off: keep the measurement
+    if (in) bcopy(in, tx + 4, n);
+    uint8_t rx[17];
+    for (int i = 0; i < 7; ++i) {
+        const int got = xifbAux(tx, in ? 4 + n : 4, rx, in ? 2 : n + 1, bar);
+        const bool complete = in ? (got == 1 || (got == 2 && rx[1] == n)) : got == n + 1;
+        if (complete && !(rx[0] & 0xf0u)) {
+            if (out) bcopy(rx + 1, out, n);
+            return true;
+        }
+        if (got > 0 && (rx[0] & 0xf0u) == 0x10u) return false; // Native NACK.
+        IODelay(400);
+    }
+    return false;
+}
+
+static bool xifbDpcdRead(uint32_t addr, uint8_t *out, int n)
+{
+    return xifbDpcdTransfer(gRegs, addr, out, nullptr, n);
+}
+
+static uint32_t xifbMeasureHz(volatile uint32_t *bar = nullptr);
+
+class XifbMtlPort {
+    volatile uint32_t *fBar;
+
+public:
+    explicit XifbMtlPort(volatile uint32_t *bar) : fBar(bar) {}
+    uint32_t read(uint32_t reg) { return fBar[reg / 4]; }
+    void write(uint32_t reg, uint32_t val) { fBar[reg / 4] = val; }
+    void delay(unsigned us) {
+        if (us >= 1000 && !(us % 1000)) IOSleep(us / 1000);
+        else IODelay(us);
+    }
+    bool wait(uint32_t reg, uint32_t mask, uint32_t expected, unsigned us) {
+        for (unsigned elapsed = 0; elapsed < us; elapsed += 10) {
+            if ((read(reg) & mask) == expected) return true;
+            IODelay(10);
+        }
+        return (read(reg) & mask) == expected;
+    }
+    bool waitVblank() {
+        const uint32_t frame = read(0x70040);
+        for (unsigned i = 0; i < 500; ++i) {
+            if (read(0x70040) != frame) return true;
+            IODelay(100);
+        }
+        return false;
+    }
+    uint32_t refresh16() { return xifbMeasureHz(fBar); }
+    void modesetFailure(const char *stage, unsigned detail = 0) {
+        XIFBLOG("Display14 failed at %s (%u): pipe=%#x ddi=%#x d2d=%#x cdclk=%#x pll=%#x demand=%#x/%#x",
+                stage, detail, read(0x70008), read(0x64000), read(0x64004), read(0x46000), read(0x46070),
+                read(0x45230), read(0x45234));
+    }
+    bool phy(uint16_t address, uint8_t &value, bool out) {
+        return xifbC10Byte(address, value, out, fBar);
+    }
+    bool phyWrite(uint16_t address, uint8_t value) { return phy(address, value, true); }
+    bool auxRead(uint32_t address, uint8_t *bytes, int length) {
+        return xifbDpcdTransfer(fBar, address, bytes, nullptr, length);
+    }
+    bool auxWrite(uint32_t address, const uint8_t *bytes, int length) {
+        return xifbDpcdTransfer(fBar, address, nullptr, bytes, length);
+    }
+    void linkTrainingConfig(unsigned rate, int rateIdx, uint8_t bw, uint8_t lanes, uint8_t downspread, uint8_t dsc) {
+        XIFBLOG("Display14 train start %u kHz: rateIdx=%d bw=%02x lanes=%02x ds=%02x dsc=%02x "
+                "func=%#x tp=%#x ddi=%#x b1=%#x clk=%#x valf=%u",
+                rate, rateIdx, bw, lanes, downspread, dsc,
+                read(0x60400), read(0x60540), read(0x64000), read(0x64004), read(0x640e0), read(0x64030));
+    }
+    void linkTrainingSample(unsigned rate, unsigned tps, unsigned attempt, bool ok,
+                            const uint8_t (&status)[6], const uint8_t (&levels)[4]) {
+        XIFBLOG("Display14 train %u kHz TPS %#x attempt %u: AUX=%d status=%02x%02x%02x%02x%02x%02x "
+                "levels=%02x%02x%02x%02x func=%#x tx=%#x b1=%#x b2=%#x valfreq=%u",
+                rate, tps, attempt, ok, status[0], status[1], status[2], status[3], status[4], status[5],
+                levels[0], levels[1], levels[2], levels[3],
+                read(0x60400), read(0x60540), read(0x64004), read(0x64008), read(0x64030));
+    }
+    bool setLevels(const uint8_t (&levels)[4]) {
+        // MTL C10 DP 1.4 training taps from ArcPanelC10.hpp. Program the
+        // transmitter before acknowledging corresponding levels to the sink.
+        constexpr uint8_t main[4][4] = {{26, 33, 38, 43}, {39, 45, 46}, {46, 55}, {62}};
+        constexpr uint8_t post[4][4] = {{0, 6, 11, 19}, {0, 7, 13}, {0, 7}, {0}};
+        for (unsigned slice = 0; slice < 2; ++slice) {
+            const uint32_t timer = 0x640d8 + 4 * slice;
+            const uint32_t savedTimer = read(timer);
+            write(timer, (savedTimer & ~0xffffffu) | 0xa000u);
+            auto phyRead = [&](uint16_t address, uint8_t &value) {
+                return xifbC10Byte(address, value, false, fBar, slice);
+            };
+            auto phyWrite = [&](uint16_t address, uint8_t value) {
+                return xifbC10Byte(address, value, true, fBar, slice);
+            };
+            uint8_t control = 0;
+            const bool saved = phyRead(0xc70, control);
+            bool ok = saved && phyWrite(0xc70, (control | 4u) & ~1u);
+            for (unsigned tx = 0; ok && tx < 2; ++tx) {
+                const uint8_t level = levels[2 * slice + tx];
+                const unsigned swing = level & 3u, emphasis = (level >> 3) & 3u;
+                const uint8_t taps[] = {0, main[swing][emphasis], post[swing][emphasis]};
+                for (unsigned index = 0; ok && index < sizeof taps; ++index) {
+                    const uint16_t a = static_cast<uint16_t>(0xd80u + (slice ^ tx) * 0x10u + index);
+                    uint8_t prev = 0;
+                    ok = phyRead(a, prev) && phyWrite(a, (prev & 0xc0u) | taps[index]);
+                }
+            }
+            uint8_t override = 0;
+            ok = ok && phyRead(0xd71, override) && phyWrite(0xd71, override | 5u) &&
+                phyWrite(0xc70, control | 5u);
+            if (saved) ok = phyWrite(0xc70, control & ~1u) && ok;
+            write(timer, savedTimer);
+            if (!ok) return false;
+        }
+        return true;
+    }
+};
+
+// Read-only EDID override loader from /Library/NullMoth/edid-override/<VVVV>-<PPPP>.bin (same trust/validation rules as NVRMFB).
+static int xifbReadEdidOverrideFile(const uint8_t *real, uint8_t *out, int cap, char *pathOut, size_t pathCap, int *errOut)
+{
+    char name[24];
+    xifbEdidOverrideName(real, name, sizeof name);
+    snprintf(pathOut, pathCap, "/Library/NullMoth/edid-override/%s", name);
+    if (errOut) *errOut = 0;
+    vfs_context_t ctx = vfs_context_create(NULL);
+    vnode_t vp = NULLVP;
+    int got = 0;
+    int oerr = vnode_open(pathOut, FREAD, 0, 0, &vp, ctx);
+    if (errOut) *errOut = oerr;
+    if (oerr == 0) {
+        struct vnode_attr va;
+        VATTR_INIT(&va);
+        VATTR_WANTED(&va, va_data_size);
+        VATTR_WANTED(&va, va_uid);
+        VATTR_WANTED(&va, va_mode);
+        if (vnode_getattr(vp, &va, ctx) != 0)
+            XIFBLOG("EDID override %s: no attributes, ignored", pathOut);
+        else if (!xifbFileTrusted(va.va_uid, va.va_mode))
+            XIFBLOG("EDID override %s: not root-owned or writable by group/others, ignored", pathOut);
+        else if (va.va_data_size < 128 || va.va_data_size > (uint64_t)cap)
+            XIFBLOG("EDID override %s: %llu B out of range, ignored", pathOut, (unsigned long long)va.va_data_size);
+        else {
+            uio_t u = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
+            if (u) {
+                uio_addiov(u, CAST_USER_ADDR_T(out), (user_size_t)va.va_data_size);
+                const int rerr = VNOP_READ(vp, u, 0, ctx);
+                const uint32_t n = (uint32_t)va.va_data_size;
+                if (rerr || uio_resid(u) != 0)
+                    XIFBLOG("EDID override %s: read error %d", pathOut, rerr);
+                else if (!xifbEdidValid(out, n) || !xifbEdidSameDisplay(out, real))
+                    XIFBLOG("EDID override %s: invalid EDID or wrong display, ignored", pathOut);
+                else
+                    got = (int)n;
+                uio_free(u);
+            }
+        }
+        vnode_close(vp, FREAD, ctx);
+    }
+    vfs_context_rele(ctx);
+    return got;
+}
+static void xifbTimingToIODT(const XifbTiming &m, UInt32 modeId, IODetailedTimingInformationV2 *d)
+{
+    bzero(d, sizeof *d);
+    d->detailedTimingModeID = modeId;
+    d->signalConfig = kIODigitalSignal;
+    d->pixelClock = d->minPixelClock = d->maxPixelClock = m.pixelClock;
+    d->horizontalActive = m.hActive;
+    d->horizontalBlanking = m.hBlanking;
+    d->horizontalSyncOffset = m.hSyncOffset;
+    d->horizontalSyncPulseWidth = m.hSyncPulseWidth;
+    d->verticalActive = m.vActive;
+    d->verticalBlanking = m.vBlanking;
+    d->verticalSyncOffset = m.vSyncOffset;
+    d->verticalSyncPulseWidth = m.vSyncPulseWidth;
+    d->horizontalSyncConfig = m.hSyncPos ? kIOSyncPositivePolarity : 0;
+    d->verticalSyncConfig = m.vSyncPos ? kIOSyncPositivePolarity : 0;
+    d->numLinks = 1;
+    d->dscCompressedBitsPerPixel = m.dscBppX16;
+    d->dscSliceWidth = m.dscSliceWidth;
+    d->dscSliceHeight = m.dscSliceHeight;
+}
+static uint32_t xifbDtRoundedHz(const IODetailedTimingInformationV2 &d)
+{
+    const uint64_t tot = (uint64_t)(d.horizontalActive + d.horizontalBlanking) * (uint64_t)(d.verticalActive + d.verticalBlanking);
+    return tot ? (uint32_t)((d.pixelClock + tot / 2ull) / tot) : 0;
+}
+static uint32_t xifbDtRefresh16(const IODetailedTimingInformationV2 &d)
+{
+    const uint64_t tot = (uint64_t)(d.horizontalActive + d.horizontalBlanking) * (uint64_t)(d.verticalActive + d.verticalBlanking);
+    return tot ? (uint32_t)(((d.pixelClock << 16) + tot / 2ull) / tot) : 0;
+}
+// pipe A's frame counter over about half a second: the refresh rate the firmware's mode runs at, in 16.16
+static uint32_t xifbMeasureHz(volatile uint32_t *bar)
+{
+    if (!bar) bar = gRegs;
+    const auto frame = [bar] { return bar[0x70040 / 4]; };
+    uint32_t a = frame(), b = a;
+    for (int i = 0; i < 500 && (b = frame()) == a; i++) IODelay(100);
+    if (b == a) return 0;
+    uint64_t t0 = mach_absolute_time(); IOSleep(500);
+    uint32_t c = frame(); for (int i = 0; i < 300 && frame() == c; i++) IODelay(100);
+    uint64_t t1 = mach_absolute_time(), ns; absolutetime_to_nanoseconds(t1 - t0, &ns);
+    uint32_t frames = frame() - b;
+    return ns ? (uint32_t)(((uint64_t)frames << 16) * 1000000000ull / ns) : 0;
 }
 
 // <bootvram> The GOP framebuffer on the ThinkBook lies in stolen memory (phys 0x7a800000), outside both GFX0 BARs, so
@@ -225,7 +458,9 @@ static bool xifbAddConsoleRange(IOService *pci)
 // the address is read from PLANE_SURF, not assumed). Our 64 pages at XIFB_CUR_GGTT lie in i915's reserved top of GGTT, so
 // pointing them at our own pages leaves everything else alone as long as the GOP block ends below them (curSetup checks).
 #define XIFB_CUR_DIM   256u
-#define XIFB_CUR_GGTT  0xfffa0000u
+#define XIFB_CUR_BYTES (XIFB_CUR_DIM * XIFB_CUR_DIM * 4u)
+#define XIFB_CUR_SLOTS 2u
+#define XIFB_CUR_GGTT  0xfff60000u   /* 2 x 256 KiB (0xfff60000..0xfffe0000), inside i915's reserved top GGTT */
 #define XIFB_GSM       0x800000u                     // GGTT PTEs in BAR0
 #define XIFB_CUR_CTL   0x70080
 #define XIFB_CUR_BASE  0x70084
@@ -281,11 +516,262 @@ static bool xifbBlSet(uint32_t v)
 
 class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     OSDeclareDefaultStructors(XeGfxIntelFramebuffer)
-    uint8_t fEdid[256]; int fEdidLen = 0; uint32_t fHz16 = 0;
+    uint8_t fRawEdid[XIFB_EDID_MAX] = {}; int fRawEdidLen = 0;
+    uint8_t fEdid[XIFB_EDID_MAX] = {}; int fEdidLen = 0;
+    uint32_t fHwMeasHz16 = 0, fHwHz16 = 0, fHz16 = 0;
+    XifbTiming fEdidModes[XIFB_MAX_EDID_MODES] = {}; int fEdidModeCount = 0;
+    uint8_t fDscCaps[16] = {};
+    uint8_t fSinkLinkCode = 0;
+    uint8_t fSinkLanes = 0;
+    XifbC10Pll fBootC10Pll {};
+    XifbC10Pll fActiveC10Pll {};
+    XifbMtlScanout fBootScanout {};
+    uint32_t fBootDsc[12] = {};
+    uint32_t fVrrMinHz = 0, fVrrMaxHz = 0;
+    uint32_t fBootW = 0, fBootH = 0;
+    IODisplayModeID fBootMode = 100, fCurMode = 100;
+    IOIndex fBootDepth = 0, fCurDepth = 0;
+    IODetailedTimingInformationV2 fDT[64] = {}; unsigned fNDT = 0;
+    bool fModesRequested = false, fModesActive = false, fNoOverride = false;
+    bool fRequireHighArm = false, fHighModesetArmed = false;
+    volatile bool fOverrideLoaded = false, fOverrideCheckedReady = false, fControllerReady = false;
+    bool fControllerReadyPublished = false;
+    thread_call_t fCtrlReadyCall = nullptr;
+    void publishControllerReady() {
+        if (!__atomic_exchange_n(&fControllerReadyPublished, true, __ATOMIC_ACQ_REL)) {
+            setProperty("XeGfxControllerReady", kOSBooleanTrue);
+            XIFBLOG("XeGfxControllerReady published");
+        }
+    }
+    IOLock *fEdidLock = nullptr;
     IOMemoryMap *fMmio = nullptr; volatile uint32_t *fR = nullptr;
     IOBufferMemoryDescriptor *fCurMem = nullptr; IOMemoryMap *fCurMap = nullptr; uint32_t *fCurKva = nullptr;
-    uint64_t fCurPte[XIFB_CUR_DIM * XIFB_CUR_DIM * 4 / 4096] = {};
+    uint64_t fCurPte[XIFB_CUR_SLOTS * XIFB_CUR_BYTES / 4096] = {};
+    unsigned fCurSlot = 0;
     IOSimpleLock *fCurLock = nullptr; bool fCurReady = false, fCurDdb = false, fCurOn = false;
+    int dtIndex(IODisplayModeID id) const {
+        for (unsigned i = 0; i < fNDT; i++)
+            if ((IODisplayModeID)fDT[i].detailedTimingModeID == id) return (int)i;
+        return -1;
+    }
+    bool dtIsBootRate(const IODetailedTimingInformationV2 &d) const {
+        if (fBootW && fBootH && (d.horizontalActive != fBootW || d.verticalActive != fBootH)) return false;
+        const uint32_t hwHz = fHwHz16 ? ((fHwHz16 + 0x8000u) >> 16) : 60u;
+        const uint32_t dHz = xifbDtRoundedHz(d);
+        return dHz + 1u >= hwHz && dHz <= hwHz + 1u;
+    }
+    unsigned seedEdidDT(unsigned n) {
+        const unsigned cap = (unsigned)(sizeof fDT / sizeof fDT[0]);
+        for (int i = 0; i < fEdidModeCount && n < cap; i++) {
+            const XifbTiming &m = fEdidModes[i];
+            if (m.requiresDsc && !m.dscBppX16) continue;
+            const uint32_t hz = (m.refreshMHz + 500u) / 1000u;
+            bool have = false;
+            for (unsigned j = 0; j < n; j++) {
+                if (fDT[j].horizontalActive != m.hActive || fDT[j].verticalActive != m.vActive) continue;
+                if (fDT[j].horizontalScaled || fDT[j].verticalScaled) continue;
+                const uint32_t dhz = xifbDtRoundedHz(fDT[j]);
+                if (dhz + 1u >= hz && dhz <= hz + 1u) { have = true; break; }
+            }
+            if (have) continue;
+            IODetailedTimingInformationV2 timing;
+            xifbTimingToIODT(m, 0x10000u | ((UInt32)i << 8), &timing);
+            if (!dtIsBootRate(timing)) fDT[n++] = timing;
+        }
+        return n;
+    }
+    void publishTimingRange() {
+        IODisplayTimingRangeV1 r; bzero(&r, sizeof r);
+        r.minPixelClock = 25000000ull; r.maxPixelClock = 2700000000ull; r.maxPixelError = 0;
+        r.supportedSyncFlags = kIORangeSupportsSeparateSyncs;
+        r.supportedSignalLevels = 0; r.supportedSignalConfigs = kIODigitalSignal;
+        r.minFrameRate = 23; r.maxFrameRate = 1000;
+        r.minLineRate = 10000; r.maxLineRate = 1000000;
+        r.maxHorizontalTotal = 16384; r.maxVerticalTotal = 16384;
+        r.charSizeHorizontalActive = r.charSizeHorizontalBlanking = r.charSizeHorizontalSyncOffset = r.charSizeHorizontalSyncPulse = 1;
+        r.charSizeVerticalActive = r.charSizeVerticalBlanking = r.charSizeVerticalSyncOffset = r.charSizeVerticalSyncPulse = 1;
+        r.charSizeHorizontalBorderLeft = r.charSizeHorizontalBorderRight = r.charSizeVerticalBorderTop = r.charSizeVerticalBorderBottom = 1;
+        r.charSizeHorizontalTotal = r.charSizeVerticalTotal = 1;
+        r.minHorizontalActiveClocks = 320; r.maxHorizontalActiveClocks = 8192;
+        r.minHorizontalBlankingClocks = 0; r.maxHorizontalBlankingClocks = 8192;
+        r.minHorizontalSyncOffsetClocks = 0; r.maxHorizontalSyncOffsetClocks = 8192;
+        r.minHorizontalPulseWidthClocks = 1; r.maxHorizontalPulseWidthClocks = 8192;
+        r.minVerticalActiveClocks = 200; r.maxVerticalActiveClocks = 8192;
+        r.minVerticalBlankingClocks = 0; r.maxVerticalBlankingClocks = 8192;
+        r.minVerticalSyncOffsetClocks = 0; r.maxVerticalSyncOffsetClocks = 8192;
+        r.minVerticalPulseWidthClocks = 1; r.maxVerticalPulseWidthClocks = 8192;
+        r.maxNumLinks = 1; r.minLink0PixelClock = 25000; r.maxLink0PixelClock = 1200000;
+        r.supportedPixelEncoding = kIORangePixelEncodingRGB444;
+        r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8;
+        r.supportedColorimetryModes = kIORangeColorimetryNativeRGB | kIORangeColorimetrysRGB;
+        r.supportedDynamicRangeModes = kIORangeDynamicRangeSDR;
+        if (OSData *g = OSData::withBytes(&r, sizeof r)) { setProperty(kIOFBTimingRangeKey, g); g->release(); }
+    }
+    void rebuildEdidModes(const char *src) {
+        if (fEdidLen < 128) return;
+        fEdidModeCount = xifbParseEdidTimings(fEdid, fEdidLen, fBootW, fBootH, fEdidModes, XIFB_MAX_EDID_MODES);
+        if (!fEdidModeCount && fBootW && fBootH)
+            fEdidModeCount = xifbParseEdidTimings(fEdid, fEdidLen, 0, 0, fEdidModes, XIFB_MAX_EDID_MODES);
+        for (int i = 0; i < fEdidModeCount; ++i) {
+            auto &mode = fEdidModes[i];
+            if (!xifbPlanEdpDsc(mode, fDscCaps)) continue;
+            // Use the GOP slice height when the running source has the same picture
+            // split and compression profile. Keep the original GOP PPS separate.
+            xifbMtlReuseGopDscHeight(mode, fBootDsc);
+            const uint32_t symbolClock = fSinkLinkCode == 0x1e && xifbC10DpClockKHz(fBootC10Pll)
+                ? xifbC10DpClockKHz(xifbC10Hbr3()) : 0;
+            XifbMtlMode program;
+            if (!xifbBuildMtlMode(mode, fDscCaps, symbolClock, fSinkLanes, program)) {
+                mode.dscBppX16 = mode.dscSliceWidth = mode.dscSliceHeight = 0;
+                continue;
+            }
+            const unsigned hz = (mode.refreshMHz + 500u) / 1000u;
+            if (OSData *pps = OSData::withBytes(program.dsc.sinkPps, sizeof program.dsc.sinkPps)) {
+                char key[32];
+                snprintf(key, sizeof key, "XeGfxDscPps%uHz", hz);
+                setProperty(key, pps);
+                pps->release();
+            }
+            XIFBLOG("Display14 %u Hz with %u kHz symbol clock: %u DSC engines, data M/N %#x/%#x, link M/N %#x/%#x",
+                    hz, program.symbolClockKHz, (unsigned)program.dsc.engineCount,
+                    program.dataM, program.dataN, program.linkM, program.linkN);
+        }
+        fVrrMinHz = 0; fVrrMaxHz = 0;
+        xifbEdidVerticalRange(fEdid, fEdidLen, &fVrrMinHz, &fVrrMaxHz);
+        if (!fOverrideLoaded) {
+            fHwHz16 = fHwMeasHz16 ? xifbSnapHzModes(fEdidModes, fEdidModeCount, fHwMeasHz16)
+                                 : (fEdidModeCount > 0 ? fEdidModes[0].refresh16 : 0);
+        }
+        if (fCurMode == fBootMode) fHz16 = fHwHz16;
+        setProperty("XeGfxEdidSource", src);
+        setProperty("XeGfxAuxEdidBytes", static_cast<uint64_t>(fEdidLen), 32);
+        setProperty("XeGfxEdidModeCount", static_cast<uint64_t>(fEdidModeCount), 32);
+        setProperty("XeGfxMeasuredRefresh16", static_cast<uint64_t>(fHwHz16), 32);
+        char summary[256] = "";
+        int pos = 0;
+        for (int i = 0; i < fEdidModeCount && pos < (int)sizeof(summary) - 24; i++) {
+            const XifbTiming &m = fEdidModes[i];
+            pos += snprintf(summary + pos, sizeof(summary) - (size_t)pos, "%s%ux%u@%u.%02uHz%s",
+                            i ? " " : "", m.hActive, m.vActive, m.refreshMHz / 1000u, (m.refreshMHz % 1000u) / 10u,
+                            m.requiresDsc ? "(DSC)" : "");
+        }
+        setProperty("XeGfxEdidModes", summary);
+        if (fVrrMinHz && fVrrMaxHz) {
+            char vrr[32];
+            snprintf(vrr, sizeof vrr, "%u-%u Hz", fVrrMinHz, fVrrMaxHz);
+            setProperty("XeGfxEdidVrrRange", vrr);
+        }
+        XIFBLOG("EDID modes (%s, %d B, %d mode(s)): %s", src, fEdidLen, fEdidModeCount, summary[0] ? summary : "none");
+    }
+    bool ensureEdidOverride() {
+        if (fNoOverride || fRawEdidLen < 128 || fOverrideLoaded || fOverrideCheckedReady) return false;
+        if (!fEdidLock) return false;
+        IOLockLock(fEdidLock);
+        bool loaded = false;
+        if (!fOverrideLoaded && !fOverrideCheckedReady) {
+            uint8_t ov[XIFB_EDID_MAX];
+            char path[96] = "";
+            int oerr = 0;
+            int got = xifbReadEdidOverrideFile(fRawEdid, ov, XIFB_EDID_MAX, path, sizeof path, &oerr);
+            if (got >= 128) {
+                bcopy(ov, fEdid, (size_t)got);
+                fEdidLen = got;
+                fOverrideLoaded = true;
+                rebuildEdidModes("override");
+                XIFBLOG("EDID override active: %s (%d B)", path, got);
+                loaded = true;
+            } else if (fControllerReady) {
+                fOverrideCheckedReady = true;
+                XIFBLOG("EDID override %s: not present/used (open err %d), keeping AUX EDID", path, oerr);
+            }
+        }
+        IOLockUnlock(fEdidLock);
+        return loaded;
+    }
+    void captureDisplay14Info() {
+        if (!gRegs) return;
+        char rbuf[384];
+        snprintf(rbuf, sizeof rbuf,
+                 "gmd=%08x dssm=%08x de_pll=%08x cdclk=%08x squash=%08x "
+                 "htot=%08x hblk=%08x hsync=%08x vtot=%08x vblk=%08x vsync=%08x src=%08x "
+                 "dm1=%08x dn1=%08x lm1=%08x ln1=%08x func=%08x msa=%08x tp=%08x tc=%08x pm=%08x "
+                 "ddi=%08x b1=%08x b2=%08x b3=%08x valf=%08x clk=%08x",
+                 xr(0x510a0), xr(0x51004), xr(0x46070), xr(0x46000), xr(0x46008),
+                 xr(0x60000), xr(0x60004), xr(0x60008), xr(0x6000c), xr(0x60010), xr(0x60014), xr(0x6001c),
+                 xr(0x60030), xr(0x60034), xr(0x60040), xr(0x60044), xr(0x60400), xr(0x60410), xr(0x60540), xr(0x70008), xr(0x70030),
+                 xr(0x64000), xr(0x64004), xr(0x64008), xr(0x6400c), xr(0x64030), xr(0x640e0));
+        setProperty("XeGfxDisplay14Regs", rbuf);
+        XIFBLOG("Display14 GOP: %s", rbuf);
+        // Meteor Lake Pipe A VDSC. The two engines are 0x100 bytes apart.
+        if (xr(0x510a0) == 0x03800008u && (xr(0x60540) & (1u << 31))) {
+            constexpr uint32_t dss1 = 0x78000, dss2 = 0x78004;
+            constexpr uint32_t pps0 = 0x78070, pps1 = 0x78170;
+            const uint32_t dsc[] = { xr(dss1), xr(dss2), xr(pps0), xr(pps0 + 4), xr(pps0 + 8), xr(pps0 + 12), xr(pps0 + 64),
+                                     xr(pps1), xr(pps1 + 4), xr(pps1 + 8), xr(pps1 + 12), xr(pps1 + 64) };
+            bcopy(dsc, fBootDsc, sizeof dsc);
+            if (OSData *data = OSData::withBytes(dsc, sizeof dsc)) {
+                setProperty("XeGfxDisplay14GopDsc", data);
+                data->release();
+            }
+            if (const char *error = xifbC10ReadPll(fBootC10Pll)) {
+                fBootC10Pll = {};
+                setProperty("XeGfxDisplay14C10Read", error);
+            } else if (OSData *data = OSData::withBytes(&fBootC10Pll, sizeof fBootC10Pll)) {
+                XifbMtlPort port(gRegs);
+                fBootScanout = xifbMtlReadScanout(port, fBootC10Pll);
+                fActiveC10Pll = fBootC10Pll;
+                setProperty("XeGfxDisplay14C10Pll", data);
+                setProperty("XeGfxDisplay14C10ClockKHz", static_cast<uint64_t>(xifbC10DpClockKHz(fBootC10Pll)), 32);
+                data->release();
+            }
+        }
+        uint8_t d100[16] = {}, d110[8] = {}, d200[8] = {}, rates[16] = {};
+        bool ok1 = xifbDpcdRead(0x100, d100, 16);
+        if (ok1 && (d100[0] == 0x06 || d100[0] == 0x0a || d100[0] == 0x14 || d100[0] == 0x1e)) {
+            fSinkLinkCode = d100[0];
+            fSinkLanes = d100[1] & 0x1fu;
+        }
+        bool ok2 = xifbDpcdRead(0x110, d110, 8);
+        bool ok3 = xifbDpcdRead(0x200, d200, 8);
+        bool okr = xifbDpcdRead(0x010, rates, 16);
+        char dbuf[256];
+        snprintf(dbuf, sizeof dbuf,
+                 "100(%d):%02x%02x%02x%02x%02x%02x%02x%02x-%02x%02x%02x 115(%d):%02x 202(%d):%02x%02x%02x "
+                 "lt=%08x dip=%08x tclk=%08x r0=%04x r7=%04x",
+                 ok1 ? 1 : 0, d100[0], d100[1], d100[2], d100[3], d100[4], d100[5], d100[6], d100[7], d100[8], d100[9], d100[10],
+                 ok2 ? 1 : 0, d110[5], ok3 ? 1 : 0, d200[2], d200[3], d200[4],
+                 xr(0x45270), xr(0x60200), xr(0x46140),
+                 okr ? (unsigned)(rates[0] | (rates[1] << 8)) : 0u,
+                 okr ? (unsigned)(rates[14] | (rates[15] << 8)) : 0u);
+        setProperty("XeGfxDpcdLink", dbuf);
+        XIFBLOG("Display14 DPCD: %s", dbuf);
+    }
+    void captureSinkCompressionState() {
+        // DP 1.4 DPCD: receiver DSC capabilities, FEC capability/configuration and sink DSC enable.
+        if (!xifbDpcdRead(0x060, fDscCaps, sizeof fDscCaps)) {
+            XIFBLOG("DPCD DSC capabilities unavailable");
+            return;
+        }
+        if (OSData *caps = OSData::withBytes(fDscCaps, sizeof fDscCaps)) {
+            setProperty("XeGfxDpcdDscCaps", caps);
+            caps->release();
+        }
+        if (!(fDscCaps[0] & 1u)) return;
+
+        uint8_t state = 0;
+        if (xifbDpcdRead(0x160, &state, 1))
+            setProperty("XeGfxDpcdDscEnable", static_cast<uint64_t>(state), 32);
+        if (xifbDpcdRead(0x090, &state, 1)) {
+            setProperty("XeGfxDpcdFecCaps", static_cast<uint64_t>(state), 32);
+            if ((state & 1u) && xifbDpcdRead(0x120, &state, 1))
+                setProperty("XeGfxDpcdFecConfig", static_cast<uint64_t>(state), 32);
+        }
+    }
+    static void curFlush(const void *p, size_t n) {
+        for (uintptr_t a = (uintptr_t)p & ~63ul, e = (uintptr_t)p + n; a < e; a += 64)
+            __asm__ __volatile__("clflush (%0)" :: "r"(a) : "memory");
+        __asm__ __volatile__("mfence" ::: "memory");
+    }
     uint32_t rd(uint32_t o) { return fR[o / 4]; }
     void wr(uint32_t o, uint32_t v) { fR[o / 4] = v; }
     void waitFrame() { uint32_t a = rd(0x70040); for (int i = 0; i < 50 && rd(0x70040) == a; i++) IODelay(500); }
@@ -317,7 +803,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
                     surf, (unsigned long long)fbEnd, rd(XIFB_P1_BUF), pctl);
             return false;
         }
-        const size_t bytes = XIFB_CUR_DIM * XIFB_CUR_DIM * 4;
+        const size_t bytes = XIFB_CUR_SLOTS * XIFB_CUR_BYTES;
         fCurMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut, bytes, 0x7ffffff000ull);
         if (!fCurMem || fCurMem->prepare() != kIOReturnSuccess) { XIFBLOG("hw cursor off: no memory"); return false; }
         fCurMap = fCurMem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
@@ -328,7 +814,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
             if (!pa || (pa & 0xfff)) { XIFBLOG("hw cursor off: page %u at %llx", i, (unsigned long long)pa); return false; }
             fCurPte[i] = pa | 1 | (1ull << 53);
         }
-        bzero(fCurKva, bytes); __asm__ __volatile__("sfence" ::: "memory");
+        bzero(fCurKva, bytes); curFlush(fCurKva, bytes);
         fCurLock = IOSimpleLockAlloc();
         fCurReady = fCurLock != nullptr;
         XIFBLOG("hw cursor ready: %ux%u ARGB at GGTT %08x, firmware framebuffer %08x-%llx", XIFB_CUR_DIM, XIFB_CUR_DIM,
@@ -349,7 +835,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
                        (y < 0 ? (1u << 31) | ((uint32_t)(-y & 0xfff) << 16) : ((uint32_t)(y & 0xfff) << 16));
         wr(XIFB_CUR_POS, pos);
         wr(XIFB_CUR_CTL, on ? (1u << 14) | 0x23u : 0);  // trickle feed off, 256x256 ARGB (0x27 is 64x64)
-        wr(XIFB_CUR_BASE, XIFB_CUR_GGTT);                // arms CTL, POS, WM and BUF_CFG
+        wr(XIFB_CUR_BASE, XIFB_CUR_GGTT + fCurSlot * XIFB_CUR_BYTES);   // arms CTL, POS, WM and BUF_CFG
     }
     SInt32 fCurX = 0, fCurY = 0; bool fCurVis = false, fCurImg = false;
 public:
@@ -358,13 +844,55 @@ public:
         setProperty("XeGfxLastClientType", (unsigned long long)type, 32);
         setProperty("XeGfxLastClientResult", (unsigned long long)(uint32_t)result, 32);
         XIFBLOG("newUserClient type %u result %#x", (unsigned)type, (unsigned)result);
+        // Publish XeGfxControllerReady only after IOFramebuffer::open() has completed
+        // and the first framebuffer client attaches, so XeGfxAccel's polling thread
+        // never races deliverModeChange() into an in-flight enableController()/open().
+        if (result == kIOReturnSuccess && type == 0 && fControllerReady)
+            publishControllerReady();
         return result;
     }
     IOReturn enableController() override {
         IOReturn result = IONDRVFramebuffer::enableController();
         setProperty("XeGfxEnableResult", (unsigned long long)(uint32_t)result, 32);
-        if (result == kIOReturnSuccess)
-            setProperty("XeGfxControllerReady", kOSBooleanTrue);
+        if (result == kIOReturnSuccess) {
+            fControllerReady = true;
+            ensureEdidOverride();
+            const bool knownPanel = fRawEdidLen >= 128 && fRawEdid[8] == 0x30 && fRawEdid[9] == 0xae &&
+                                   fRawEdid[10] == 0xa1 && fRawEdid[11] == 0x8b;
+            const bool usableLink = fSinkLinkCode == 0x1e && fSinkLanes == 4 &&
+                                    xifbC10DpClockKHz(fBootC10Pll) == 162000 &&
+                                    (fBootDsc[1] & 0x80008000u) == 0x80008000u;
+            if (fModesRequested && knownPanel && usableLink && fEdidModeCount > 1 && !fModesActive) {
+                IODisplayModeID mode = 0;
+                IOIndex depth = 0;
+                const IOReturn modeResult = IONDRVFramebuffer::getCurrentDisplayMode(&mode, &depth);
+                if (modeResult == kIOReturnSuccess && mode != 0) {
+                    fCurMode = fBootMode = mode;
+                    fCurDepth = fBootDepth = depth;
+                    fNDT = seedEdidDT(0);
+                    publishTimingRange();
+                    fModesActive = true;
+                }
+                XIFBLOG("experimental modes %s: native mode %#x, depth %u, result %#x",
+                        fModesActive ? "enabled" : "disabled", (unsigned)mode, (unsigned)depth, (unsigned)modeResult);
+            }
+            // Defer XeGfxControllerReady until newUserClient(0) (or 500 ms fallback)
+            // so XeGfxAccel::waitControllerAndDeliverModeChange() never collides with open().
+            if (!fCtrlReadyCall) {
+                fCtrlReadyCall = thread_call_allocate(
+                    [](thread_call_param_t p0, thread_call_param_t) {
+                        auto *self = static_cast<XeGfxIntelFramebuffer *>(p0);
+                        self->publishControllerReady();
+                        self->release();
+                    }, this);
+            }
+            if (fCtrlReadyCall && !__atomic_load_n(&fControllerReadyPublished, __ATOMIC_ACQUIRE)) {
+                retain();
+                uint64_t dl;
+                clock_interval_to_deadline(500, kMillisecondScale, &dl);
+                if (thread_call_enter_delayed(fCtrlReadyCall, dl)) release();
+            }
+        }
         XIFBLOG("enableController result %#x", (unsigned)result);
         return result;
     }
@@ -394,21 +922,24 @@ public:
         ci.hardwareCursorData = (UInt8 *)st;
         bool ok = convertCursorImage(img, &d, &ci) && ci.cursorWidth && ci.cursorHeight &&
                   ci.cursorWidth <= XIFB_CUR_DIM && ci.cursorHeight <= XIFB_CUR_DIM;
+        const unsigned nextSlot = fCurSlot ^ 1u;
+        uint32_t *dst = fCurKva + nextSlot * (XIFB_CUR_DIM * XIFB_CUR_DIM);
         if (ok) {
-            // premultiplied ARGB, rows of 256 pixels
+            // premultiplied ARGB into the inactive slot, then flush WB cache lines to DRAM before arming CUR_BASE
             for (unsigned y = 0; y < XIFB_CUR_DIM; y++)
                 for (unsigned x = 0; x < XIFB_CUR_DIM; x++) {
                     uint32_t p = (y < ci.cursorHeight && x < ci.cursorWidth) ? st[y * ci.cursorWidth + x] : 0, a = p >> 24;
                     uint32_t r = (((p >> 16) & 255) * a + 127) / 255, g = (((p >> 8) & 255) * a + 127) / 255, b = ((p & 255) * a + 127) / 255;
-                    fCurKva[y * XIFB_CUR_DIM + x] = (a << 24) | (r << 16) | (g << 8) | b;
+                    dst[y * XIFB_CUR_DIM + x] = (a << 24) | (r << 16) | (g << 8) | b;
                 }
-            __asm__ __volatile__("sfence" ::: "memory");
+            curFlush(dst, bytes);
         }
         IOFree(st, bytes);
         static unsigned n; if (++n <= 4) XIFBLOG("hw cursor image %u: %s %ux%u", n, ok ? "ok" : "declined", (unsigned)ci.cursorWidth, (unsigned)ci.cursorHeight);
         if (!ok) return kIOReturnUnsupported;
         curDdb();   // once: waits two frames, so here (thread context) and not in setCursorState
         IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
+        fCurSlot = nextSlot;
         curPtes(); fCurImg = true; if (fCurDdb) curRegs(fCurX, fCurY, fCurVis);
         IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
         return kIOReturnSuccess;
@@ -454,19 +985,43 @@ public:
             }
             if (mb) { provider->setProperty("VRAM,totalMB", (unsigned long long)mb, 32); XIFBLOG("VRAM,totalMB %u", mb); }
         }
+        {
+            int fl = 0;
+            // The ThinkBook's measured C10 and DSC configuration is checked after
+            // the AUX read. Keep the GOP-only path available for escape boots.
+            fModesRequested = !xegfx_boot_disabled() &&
+                              !PE_parse_boot_argn("-xeintelfbsinglemode", &fl, sizeof fl);
+            fRequireHighArm = PE_parse_boot_argn("-xeintelfbarmhigh", &fl, sizeof fl) != 0;
+            fNoOverride = PE_parse_boot_argn("-xeintelfbnoedidoverride", &fl, sizeof fl) != 0;
+            fEdidLock = IOLockAlloc();
+            PE_Video pv; bzero(&pv, sizeof pv);
+            if (IOService::getPlatform()->getConsoleInfo(&pv) == kIOReturnSuccess && pv.v_width && pv.v_height) {
+                fBootW = (uint32_t)pv.v_width;
+                fBootH = (uint32_t)pv.v_height;
+            }
+        }
         if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider)) {
             int off = 0;
             if (!PE_parse_boot_argn("-xeintelfbnoedid", &off, sizeof off))
                 if (IOMemoryMap *m = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0)) {
                     gRegs = (volatile uint32_t *)m->getVirtualAddress();
-                    if (xifbReadEdid(fEdid, &fEdidLen))
+                    if ((!fBootW || !fBootH)) {
+                        const uint32_t psz = xr(XIFB_P1_SIZE);
+                        if (psz) { fBootW = (psz & 0xffffu) + 1u; fBootH = ((psz >> 16) & 0xffffu) + 1u; }
+                    }
+                    captureDisplay14Info();
+                    if (xifbReadEdid(fRawEdid, &fRawEdidLen)) {
+                        bcopy(fRawEdid, fEdid, (size_t)fRawEdidLen);
+                        fEdidLen = fRawEdidLen;
                         XIFBLOG("EDID %d B, maker %02x%02x product %02x%02x, %ux%u mm", fEdidLen, fEdid[8], fEdid[9], fEdid[11],
                                 fEdid[10], fEdid[21] * 10, fEdid[22] * 10);
-                    else { fEdidLen = 0; XIFBLOG("EDID: AUX A read failed, the display stays unnamed"); }
-                    uint32_t meas = xifbMeasureHz();
-                    fHz16 = fEdidLen ? xifbSnapHz(fEdid, fEdidLen, meas) : meas;
-                    XIFBLOG("refresh measured %u.%02u Hz, reported %u.%02u Hz", meas >> 16, ((meas & 0xffff) * 100) >> 16,
-                            fHz16 >> 16, ((fHz16 & 0xffff) * 100) >> 16);
+                    } else { fRawEdidLen = 0; fEdidLen = 0; XIFBLOG("EDID: AUX A read failed, the display stays unnamed"); }
+                    captureSinkCompressionState();
+                    fHwMeasHz16 = xifbMeasureHz();
+                    if (fEdidLen >= 128) rebuildEdidModes("aux");
+                    else fHwHz16 = fHz16 = fHwMeasHz16;
+                    XIFBLOG("refresh measured %u.%02u Hz, reported %u.%02u Hz", fHwMeasHz16 >> 16, ((fHwMeasHz16 & 0xffff) * 100) >> 16,
+                            fHwHz16 >> 16, ((fHwHz16 & 0xffff) * 100) >> 16);
                     gRegs = nullptr; fMmio = m; fR = (volatile uint32_t *)m->getVirtualAddress();
                 }
         }
@@ -478,7 +1033,7 @@ public:
         bool vram = OSDynamicCast(IOPCIDevice, provider) && xifbAddConsoleRange(provider);
         setProperty("XeGfxConsoleAperture", vram);
         setProperty("XeGfxAuxEdidBytes", static_cast<uint64_t>(fEdidLen), 32);
-        setProperty("XeGfxMeasuredRefresh16", static_cast<uint64_t>(fHz16), 32);
+        setProperty("XeGfxMeasuredRefresh16", static_cast<uint64_t>(fHwHz16), 32);
         bool ok = IONDRVFramebuffer::start(provider);
         // the name is still the class name here; it becomes ".Display_boot" when the boot NDRV opens it
         XIFBLOG("IONDRVFramebuffer start %s, name %s", ok ? "ok" : "FAILED", getName());
@@ -491,11 +1046,13 @@ public:
             XIFBLOG("IOFBDependentID %#llx, IOFBDependentIndex 0", provider->getRegistryEntryID());
         }
         uint32_t t[13];
-        if (ok && vram && fEdidLen && !getProperty("NVRMTiming") && xifbEdidTiming(fEdid, fEdidLen, t))
+        int bootTi = xifbFindModeByHz(fEdidModes, fEdidModeCount, fHwHz16);
+        if (ok && vram && bootTi >= 0 && !getProperty("NVRMTiming") && xifbPackNvrmTiming(fEdidModes[bootTi], t))
             if (OSData *d = OSData::withBytes(t, sizeof t)) {
                 setProperty("NVRMTiming", d); d->release();
                 XIFBLOG("NVRMTiming %ux%u, pixel clock %u Hz, totals %ux%u, %u.%03u Hz", t[2], t[6], t[1], t[5], t[9], t[10] / 1000, t[10] % 1000);
             }
+        if (ok) ensureEdidOverride();
         return ok;
     }
     IODeviceMemory *findVRAM() override {
@@ -512,43 +1069,52 @@ public:
     // Boot-arg -xeintelfbnovbl keeps the boot NDRV's answer (no VBL).
     IOFBInterruptProc fVblProc = nullptr; OSObject *fVblTarget = nullptr; void *fVblRef = nullptr;
     volatile bool fVblEnabled = false, fVblStop = false; thread_call_t fVblCall = nullptr;
-    uint32_t fVblCount = 0; uint64_t fVblLastAbs = 0, fVblPeriodAbs = 0, fVblPollAbs = 0, fVblEarlyAbs = 0;
+    uint32_t fVblCount = 0; uint64_t fVblLastAbs = 0, fVblPeriodAbs = 0, fVblPollAbs = 0, fVblEarlyAbs = 0, fVblSpinAbs = 0;
     uint64_t fVblFired = 0, fVblSynthetic = 0; int fVblToken = 0;
     static void vblThunk(thread_call_param_t me, thread_call_param_t) { ((XeGfxIntelFramebuffer *)me)->vblTick(); }
     void vblTick() {
         if (fVblStop) return;
-        const uint64_t now = mach_absolute_time();
-        const uint32_t c = rd(0x70040);
+        const uint64_t period = __atomic_load_n(&fVblPeriodAbs, __ATOMIC_RELAXED);
+        uint64_t now = mach_absolute_time();
+        uint32_t c = rd(0x70040);
+        // When close to the expected hardware VBlank edge, micro-poll briefly instead of re-arming a 250 us
+        // thread_call (whose timer leeway overshoots VBlank by 0.5-1.5 ms and starves WindowServer).
+        if (c == fVblCount && fVblLastAbs && now + fVblSpinAbs >= fVblLastAbs + period) {
+            for (int k = 0; k < 40 && (c = rd(0x70040)) == fVblCount; k++) IODelay(20);
+            now = mach_absolute_time();
+        }
         bool fire = false;
         if (c != fVblCount) { fVblCount = c; fVblLastAbs = now; fire = true; }
-        else if (now - fVblLastAbs > 2 * fVblPeriodAbs) { fVblLastAbs = now; fire = true; fVblSynthetic++; }
+        else if (now - fVblLastAbs > 2 * period) { fVblLastAbs = now; fire = true; fVblSynthetic++; }
         if (fire && fVblEnabled && fVblProc) {
             fVblProc(fVblTarget, fVblRef);
             if (++fVblFired == 600) XIFBLOG("VBL: 600 refreshes delivered (%llu from the period, the frame counter stopped)", fVblSynthetic);
         }
-        // shortly before the next refresh, then every 250 us until the counter moves
-        const uint64_t next = fVblLastAbs + fVblPeriodAbs - fVblEarlyAbs;
+        // Wake 1.5 ms before the next refresh so timer coalescing never overshoots, then 250 us until spin window
+        const uint64_t next = fVblLastAbs + period - fVblEarlyAbs;
         thread_call_enter_delayed(fVblCall, next > now + fVblPollAbs ? next : now + fVblPollAbs);
     }
 public:
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **iref) override {
         int off = 0;
-        if (type != kIOFBVBLInterruptType || !fR || !fHz16 || PE_parse_boot_argn("-xeintelfbnovbl", &off, sizeof off))
+        const uint32_t hwHz16 = fHwHz16 ? fHwHz16 : fHz16;
+        if (type != kIOFBVBLInterruptType || !fR || !hwHz16 || PE_parse_boot_argn("-xeintelfbnovbl", &off, sizeof off))
             return IONDRVFramebuffer::registerForInterruptType(type, proc, target, ref, iref);
         if (fVblProc) return kIOReturnBusy;
         // thread_call_allocate_with_priority and thread_call_cancel_wait are com.apple.kpi.private: a third-party kext
         // does not link against them (2026-11-03 16:41, kmutil "could not find a kext which exports this symbol")
         if (!fVblCall) fVblCall = thread_call_allocate(vblThunk, this);
         if (!fVblCall) return IONDRVFramebuffer::registerForInterruptType(type, proc, target, ref, iref);
-        const uint64_t periodNs = (65536ull * 1000000000ull) / fHz16;
+        const uint64_t periodNs = (65536ull * 1000000000ull) / hwHz16;
         nanoseconds_to_absolutetime(periodNs, &fVblPeriodAbs);
         nanoseconds_to_absolutetime(250000, &fVblPollAbs);
-        nanoseconds_to_absolutetime(1000000, &fVblEarlyAbs);
+        nanoseconds_to_absolutetime(1500000, &fVblEarlyAbs);
+        nanoseconds_to_absolutetime(600000, &fVblSpinAbs);
         fVblProc = proc; fVblTarget = target; fVblRef = ref; fVblEnabled = true; fVblStop = false;
         fVblCount = rd(0x70040); fVblLastAbs = mach_absolute_time();
         thread_call_enter_delayed(fVblCall, fVblLastAbs + fVblPollAbs);
         if (iref) *iref = &fVblToken;
-        XIFBLOG("VBL: from pipe A's frame counter, %u.%02u Hz (period %llu us)", fHz16 >> 16, ((fHz16 & 0xffff) * 100) >> 16, periodNs / 1000);
+        XIFBLOG("VBL: from pipe A's frame counter, %u.%02u Hz (period %llu us)", hwHz16 >> 16, ((hwHz16 & 0xffff) * 100) >> 16, periodNs / 1000);
         return kIOReturnSuccess;
     }
     IOReturn unregisterInterrupt(void *iref) override {
@@ -564,11 +1130,17 @@ public:
         fVblEnabled = state != kDisabledInterruptState;
         return kIOReturnSuccess;
     }
-    bool hasDDCConnect(IOIndex ci) override { return fEdidLen ? true : IONDRVFramebuffer::hasDDCConnect(ci); }
+    bool hasDDCConnect(IOIndex ci) override {
+        return fRawEdidLen ? true : IONDRVFramebuffer::hasDDCConnect(ci);
+    }
     IOReturn getDDCBlock(IOIndex ci, UInt32 block, IOSelect type, IOOptionBits opt, UInt8 *data, IOByteCount *len) override {
-        if (!fEdidLen) return IONDRVFramebuffer::getDDCBlock(ci, block, type, opt, data, len);
-        if (!data || !len || block < 1 || (int)(block * 128) > fEdidLen) return kIOReturnUnsupported;
-        IOByteCount n = *len < 128 ? *len : 128; bcopy(fEdid + (block - 1) * 128, data, n); *len = n;
+        const uint8_t *edid = fModesActive ? fEdid : fRawEdid;
+        const unsigned edidLen = fModesActive ? fEdidLen : fRawEdidLen;
+        if (!edidLen) return IONDRVFramebuffer::getDDCBlock(ci, block, type, opt, data, len);
+        if (!data || !len || block < 1 || block > edidLen / 128) return kIOReturnUnsupported;
+        const IOByteCount n = *len < 128 ? *len : 128;
+        bcopy(edid + (block - 1) * 128, data, n);
+        *len = n;
         return kIOReturnSuccess;
     }
     IOReturn getAttributeForConnection(IOIndex ci, IOSelect attr, uintptr_t *value) override {
@@ -590,14 +1162,234 @@ public:
         if (displayType) *displayType = kPanelTFTConnect;
         return kIOReturnSuccess;
     }
+    IOItemCount getDisplayModeCount() override {
+        if (!fModesActive) return IONDRVFramebuffer::getDisplayModeCount();
+        return 1 + fNDT;
+    }
+    IOReturn getDisplayModes(IODisplayModeID *allDisplayModes) override {
+        if (!fModesActive) return IONDRVFramebuffer::getDisplayModes(allDisplayModes);
+        if (!allDisplayModes) return kIOReturnBadArgument;
+        allDisplayModes[0] = fBootMode;
+        for (unsigned i = 0; i < fNDT; i++) allDisplayModes[i + 1] = (IODisplayModeID)fDT[i].detailedTimingModeID;
+        return kIOReturnSuccess;
+    }
     // the panel's size and refresh, and ValidForHiRes so the 2x sizes reach Displays settings (I-059 on NVRMFB)
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
+        if (!info) return kIOReturnBadArgument;
+        if (fModesActive) {
+            int idx = dtIndex(mode);
+            if (idx >= 0) {
+                const IODetailedTimingInformationV2 &d = fDT[idx];
+                bzero(info, sizeof *info);
+                info->maxDepthIndex = 0;
+                info->nominalWidth = d.horizontalActive;
+                info->nominalHeight = d.verticalActive;
+                info->refreshRate = xifbDtRefresh16(d);
+                info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeValidForHiResFlag |
+                              kDisplayModeAcceleratorBackedFlag | kDisplayModeNativeFlag;
+                if (dtIsBootRate(d)) info->flags |= kDisplayModeDefaultFlag;
+                if (fEdidLen >= 128 && fEdid[21] && fEdid[22]) { info->imageWidth = fEdid[21] * 10; info->imageHeight = fEdid[22] * 10; }
+                return kIOReturnSuccess;
+            }
+        }
         IOReturn r = IONDRVFramebuffer::getInformationForDisplayMode(mode, info);
-        if (r != kIOReturnSuccess || !info) return r;
-        if (fHz16) info->refreshRate = fHz16;
-        if (fEdidLen && fEdid[21] && fEdid[22]) { info->imageWidth = fEdid[21] * 10; info->imageHeight = fEdid[22] * 10; }
+        if (r != kIOReturnSuccess) return r;
+        if (fHwHz16) info->refreshRate = fHwHz16;
+        if (fRawEdidLen >= 128 && fRawEdid[21] && fRawEdid[22]) {
+            info->imageWidth = fRawEdid[21] * 10;
+            info->imageHeight = fRawEdid[22] * 10;
+        }
         info->flags |= kDisplayModeValidForHiResFlag;
         return r;
+    }
+    IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
+        if (!info) return kIOReturnUnsupportedMode;
+        if (fModesActive) {
+            int idx = dtIndex(mode);
+            if (idx >= 0) {
+                bzero(info, sizeof *info);
+                info->appleTimingID = kIOTimingIDInvalid;
+                info->detailedInfo.v2 = fDT[idx];
+                info->flags = kIODetailedTimingValid;
+                return kIOReturnSuccess;
+            }
+            if (mode == fBootMode && fEdidModeCount > 0) {
+                int bi = xifbFindModeByHz(fEdidModes, fEdidModeCount, fHwHz16);
+                if (bi >= 0) {
+                    bzero(info, sizeof *info);
+                    info->appleTimingID = kIOTimingIDInvalid;
+                    xifbTimingToIODT(fEdidModes[bi], (UInt32)fBootMode, &info->detailedInfo.v2);
+                    info->flags = kIODetailedTimingValid;
+                    return kIOReturnSuccess;
+                }
+            }
+        }
+        return IONDRVFramebuffer::getTimingInfoForDisplayMode(mode, info);
+    }
+    IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi) override {
+        if (fModesActive && mode != fBootMode && dtIndex(mode) >= 0)
+            return IONDRVFramebuffer::getPixelInformation(fBootMode, depth, aperture, pi);
+        return IONDRVFramebuffer::getPixelInformation(mode, depth, aperture, pi);
+    }
+    IOReturn connectFlags(IOIndex ci, IODisplayModeID mode, IOOptionBits *flags) override {
+        if (fModesActive && mode != fBootMode) {
+            int idx = dtIndex(mode);
+            if (idx >= 0) {
+                if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (dtIsBootRate(fDT[idx]) ? kDisplayModeDefaultFlag : 0);
+                return kIOReturnSuccess;
+            }
+        }
+        return IONDRVFramebuffer::connectFlags(ci, mode, flags);
+    }
+    IOReturn validateDetailedTiming(void *description, IOByteCount descripSize) override {
+        if (!fModesActive) return IONDRVFramebuffer::validateDetailedTiming(description, descripSize);
+        if (!description) return kIOReturnBadArgument;
+        ensureEdidOverride();
+        IODetailedTimingInformationV2 *d = nullptr;
+        if (descripSize == sizeof(IOFBDisplayModeDescription))
+            d = &((IOFBDisplayModeDescription *)description)->timingInfo.detailedInfo.v2;
+        else if (descripSize == sizeof(IODetailedTimingInformationV2))
+            d = (IODetailedTimingInformationV2 *)description;
+        if (!d) return kIOReturnBadArgument;
+        if (d->horizontalScaled || d->verticalScaled || d->horizontalScaledInset || d->verticalScaledInset) return kIOReturnUnsupportedMode;
+        if (d->scalerFlags & kIOScaleRotateFlags) return kIOReturnUnsupportedMode;
+        if (d->horizontalBorderLeft | d->horizontalBorderRight | d->verticalBorderTop | d->verticalBorderBottom) return kIOReturnUnsupportedMode;
+        const uint32_t hz = xifbDtRoundedHz(*d);
+        int mi = xifbMatchTiming(fEdidModes, fEdidModeCount, d->horizontalActive, d->verticalActive, hz);
+        if (mi < 0 || (fEdidModes[mi].requiresDsc && !fEdidModes[mi].dscBppX16))
+            return kIOReturnUnsupportedMode;
+        if (!d->minPixelClock) d->minPixelClock = d->pixelClock;
+        if (!d->maxPixelClock) d->maxPixelClock = d->pixelClock;
+        if (fEdidModes[mi].requiresDsc) {
+            d->dscCompressedBitsPerPixel = fEdidModes[mi].dscBppX16;
+            d->dscSliceWidth = fEdidModes[mi].dscSliceWidth;
+            d->dscSliceHeight = fEdidModes[mi].dscSliceHeight;
+        }
+        if (descripSize == sizeof(IOFBDisplayModeDescription)) {
+            IODisplayModeInformation *info = &((IOFBDisplayModeDescription *)description)->info;
+            info->maxDepthIndex = 0;
+            info->nominalWidth = d->horizontalActive;
+            info->nominalHeight = d->verticalActive;
+            info->refreshRate = xifbDtRefresh16(*d);
+            info->flags |= kDisplayModeValidForHiResFlag | kDisplayModeAcceleratorBackedFlag;
+        }
+        return kIOReturnSuccess;
+    }
+    IOReturn setDetailedTimings(OSArray *array) override {
+        if (!fModesActive) return IONDRVFramebuffer::setDetailedTimings(array);
+        ensureEdidOverride();
+        if (!array) {
+            removeProperty(kIOFBDetailedTimingsKey);
+            fNDT = seedEdidDT(0);
+            return kIOReturnSuccess;
+        }
+        const unsigned cap = (unsigned)(sizeof fDT / sizeof fDT[0]);
+        unsigned n = 0;
+        const unsigned offered = array->getCount();
+        for (unsigned i = 0; i < offered && n < cap; i++) {
+            OSData *data = OSDynamicCast(OSData, array->getObject(i));
+            if (!data || data->getLength() < sizeof(IODetailedTimingInformationV2)) continue;
+            IODetailedTimingInformationV2 t;
+            bcopy(data->getBytesNoCopy(), &t, sizeof t);
+            if (!t.detailedTimingModeID || t.detailedTimingModeID == (UInt32)fBootMode || dtIsBootRate(t)) continue;
+            if (t.horizontalScaled || t.verticalScaled || (t.scalerFlags & kIOScaleRotateFlags)) continue;
+            int mi = xifbMatchTiming(fEdidModes, fEdidModeCount, t.horizontalActive, t.verticalActive, xifbDtRoundedHz(t));
+            if (mi < 0 || (fEdidModes[mi].requiresDsc && !fEdidModes[mi].dscBppX16)) continue;
+            if (fEdidModes[mi].requiresDsc) {
+                t.dscCompressedBitsPerPixel = fEdidModes[mi].dscBppX16;
+                t.dscSliceWidth = fEdidModes[mi].dscSliceWidth;
+                t.dscSliceHeight = fEdidModes[mi].dscSliceHeight;
+            }
+            fDT[n++] = t;
+        }
+        const unsigned fromMac = n;
+        n = seedEdidDT(n);
+        fNDT = n;
+        setProperty(kIOFBDetailedTimingsKey, array);
+        setProperty("XeGfxDetailedTimings", (unsigned long long)n, 32);
+        XIFBLOG("setDetailedTimings: %u installed (%u macOS, %u EDID/DisplayID; offered %u), current %#x",
+                n, fromMac, n - fromMac, offered, (unsigned)fCurMode);
+        return kIOReturnSuccess;
+    }
+    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
+        if (!fModesActive) return IONDRVFramebuffer::getCurrentDisplayMode(mode, depth);
+        if (mode) *mode = fCurMode;
+        if (depth) *depth = fCurDepth;
+        return kIOReturnSuccess;
+    }
+    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
+        return IONDRVFramebuffer::getStartupDisplayMode(mode, depth);
+    }
+    IOReturn setProperties(OSObject *properties) override {
+        const auto *dict = OSDynamicCast(OSDictionary, properties);
+        const auto *arm = dict ? dict->getObject("XeGfxArmHighModeset") : nullptr;
+        if (!arm) return IONDRVFramebuffer::setProperties(properties);
+        if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+            return kIOReturnNotPrivileged;
+        if (arm != kOSBooleanTrue) return kIOReturnBadArgument;
+        if (!fModesActive) return kIOReturnNotReady;
+        __atomic_store_n(&fHighModesetArmed, true, __ATOMIC_RELEASE);
+        XIFBLOG("Display14 armed for one high refresh modeset");
+        return kIOReturnSuccess;
+    }
+    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
+        if (!fModesActive) return IONDRVFramebuffer::setDisplayMode(mode, depth);
+        if (depth != fBootDepth) return kIOReturnUnsupportedMode;
+        if (mode == fCurMode) return kIOReturnSuccess;
+        if (!fR || !xifbC10DpClockKHz(fBootC10Pll)) return kIOReturnUnsupportedMode;
+
+        XifbMtlScanout target = fBootScanout;
+        uint64_t pixelClock = 0;
+        uint32_t expectedHz = fHwHz16;
+        if (mode != fBootMode) {
+            const int idx = dtIndex(mode);
+            if (idx < 0) return kIOReturnUnsupportedMode;
+            const auto &d = fDT[idx];
+            const int mi = xifbMatchTiming(fEdidModes, fEdidModeCount, d.horizontalActive, d.verticalActive, xifbDtRoundedHz(d));
+            if (mi < 0) return kIOReturnUnsupportedMode;
+            const auto &timing = fEdidModes[mi];
+            XifbMtlMode program {};
+            if (!xifbBuildMtlMode(timing, fDscCaps, 810000, fSinkLanes, program) ||
+                program.dsc.enginePps[0] != fBootDsc[2] || program.dsc.enginePps[1] != fBootDsc[3] ||
+                program.dsc.enginePps[2] != fBootDsc[4] || program.dsc.enginePps[3] != fBootDsc[5] ||
+                program.dsc.enginePps[16] != fBootDsc[6])
+                return kIOReturnUnsupportedMode;
+            target = xifbMtlHighScanout(program, fBootScanout, timing.pixelClock);
+            pixelClock = timing.pixelClock;
+            expectedHz = timing.refresh16;
+        }
+        if (mode != fBootMode && !__atomic_load_n(&fControllerReadyPublished, __ATOMIC_ACQUIRE)) {
+            XIFBLOG("Display14 deferred high refresh mode %#x before controller ready", (unsigned)mode);
+            return kIOReturnNotReady;
+        }
+        if (mode != fBootMode && fRequireHighArm &&
+            !__atomic_exchange_n(&fHighModesetArmed, false, __ATOMIC_ACQ_REL)) {
+            XIFBLOG("Display14 rejected unarmed high refresh mode %#x", (unsigned)mode);
+            return kIOReturnNotReady;
+        }
+        XifbMtlPort port(fR);
+        uint32_t measured = 0;
+        const auto result = xifbMtlSwitchScanout(port, target, fActiveC10Pll, pixelClock, expectedHz, fHz16, measured);
+        setProperty("XeGfxModesetResult", static_cast<uint64_t>(result), 32);
+        XIFBLOG("Display14 modeset %u: result %u, frame counter %u.%02u Hz",
+                mode, (unsigned)result, measured >> 16, (measured & 0xffffu) * 100u >> 16);
+        if (result != XifbMtlScanoutResult::applied) {
+            if (result == XifbMtlScanoutResult::restoreFailed) {
+                setProperty("XeGfxMeasuredRefresh16", 0ULL, 32);
+                removeProperty("XeGfxCurrentRefreshHz");
+            }
+            return result == XifbMtlScanoutResult::cdclkTooLow ? kIOReturnUnsupportedMode : kIOReturnIOError;
+        }
+
+        fActiveC10Pll = target.pll;
+        fCurMode = mode; fCurDepth = depth; fHz16 = measured;
+        uint64_t period = 0;
+        nanoseconds_to_absolutetime(65536ull * 1000000000ull / measured, &period);
+        __atomic_store_n(&fVblPeriodAbs, period, __ATOMIC_RELAXED);
+        setProperty("XeGfxCurrentModeID", static_cast<uint64_t>(fCurMode), 32);
+        setProperty("XeGfxCurrentRefreshHz", static_cast<uint64_t>((measured + 0x8000u) >> 16), 32);
+        setProperty("XeGfxMeasuredRefresh16", static_cast<uint64_t>(measured), 32);
+        return kIOReturnSuccess;
     }
 };
 
