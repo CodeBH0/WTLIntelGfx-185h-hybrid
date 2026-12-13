@@ -4,3 +4,5 @@ RELEASE.md
 .DS_Store
 .harness-work/
 *.tar.gz
+__pycache__/
+*.py[cod]

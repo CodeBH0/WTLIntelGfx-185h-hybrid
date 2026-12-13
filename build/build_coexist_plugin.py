@@ -193,7 +193,13 @@ def build_userland(source, headers, output, assets):
     air_runtime = binaries / 'air-runtime'
     air_runtime.mkdir()
     for library in (assets / 'air-runtime').glob('*.dylib'):
-        shutil.copyfile(library, air_runtime / library.name)
+        # Clone unchanged AIR libraries on APFS. cp falls back to copying
+        # across volumes or on filesystems without copy-on-write support.
+        target = air_runtime / library.name
+        if subprocess.check_output(['/usr/bin/xattr', library]):
+            shutil.copyfile(library, target)  # Keep extended attributes out of the bundle.
+        else:
+            run('/bin/cp', '-c', library, target)
     if not (air_runtime / 'libLLVM.dylib').is_file():
         raise ValueError("XeGfx AIR runtime is missing libLLVM.dylib")
     for path in bundle.rglob('*'):
