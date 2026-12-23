@@ -27,6 +27,8 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; 
                  void *sparse;   /* a sparse image (NVMTL_SPARSE_TEXTURES=1): its nvmtl_vk_sparse_info, freed with the image */
                  uint8_t hz_ut;   /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
                  uint8_t ipark_key;
+                 uint8_t ipark_dirty;   /* recycled from ipark with prior owner's pixels; cleared on first write/pass */
+                 uint8_t mempark_type1; /* memoryTypeIndex + 1 for standalone >16 MiB PAT0 DEVICE_LOCAL VkDeviceMemory eligible for size-bucket recycle */
                  uint32_t hz_surf_id; /* canonical IOSurfaceID for hazard tracking across multiple imports */ } nvk_image;
 #define NVMTL_NVAR 16
 #define NVMTL_NVAR_MAX 4096
@@ -141,7 +143,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                     dynamic state is bound, since binding a pipeline without them leaves that state undefined */
                  uint8_t db_on; float db_lo, db_hi;
                  const void *last_static_fn[2];
-                 uint8_t topo_set, topo_restart, dyn_mod;
+                 uint8_t topo_set, topo_restart, dyn_mod, shader_write_dirty;
                  int8_t last_cull; uint8_t last_vp_ok, last_sc_ok, skip_def_vp, skip_def_sc;
                  float last_vp[6]; int32_t last_sc[4];
                  int dead; /* made after the device was lost: records nothing, submits as "device removed" (nvmtl_vk_cmd_begin) */
@@ -155,6 +157,7 @@ const char *nvmtl_vk_device_name(void);
 /* the GPU vendor (0x10de, 0x1002, 0x8086) of this process's Metal device; set from the accelerator it was made on */
 uint16_t nvmtl_vk_set_accelerator(mach_port_t accelerator);
 uint16_t nvmtl_vk_vendor(void);
+int  nvmtl_vk_fbloop_supported(void);
 void nvmtl_vk_limits(uint32_t *layers, uint32_t *shared_bytes, uint32_t wg[3], uint32_t *wg_inv, uint32_t *sm);
 int nvmtl_vk_tg_reject(const uint32_t l[3], const uint32_t *t, const char *kernel, uint32_t lin);
 void nvmtl_vk_pubcaps(uint32_t *color_samples, uint32_t *depth_samples, uint64_t *max_storage_range, uint64_t *linear_align);
@@ -361,7 +364,7 @@ void nvmtl_vk_image_upload_poll(nvk_image *img);
 void nvmtl_vk_boost_note_work(uint32_t nenc);
 int  nvmtl_vk_asyncup_on(void);
 int  nvmtl_vk_lazypass_on(void);
-void nvmtl_vk_host_pages_drop(nvk_buffer *cache);
+void nvmtl_vk_host_pages_drop(nvk_buffer *cache, const void *surface);
 /* The surface and cookie the next host-page copy on this thread belongs to (cookie 0 = none): lets wrappers of one surface share an import (NVMTL_HOST_PAGES_SHARE=1). */
 void nvmtl_vk_host_pages_key(uint32_t surface_id, uint64_t cookie);
 int  nvmtl_vk_copy_buffer(nvk_queue *q, nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t dstOff, size_t size);
@@ -438,6 +441,9 @@ int  nvmtl_vk_image_gen_mipmaps(nvk_queue *q, nvk_image *img);
 int  nvmtl_vk_image_view_create(nvk_image *img, int bgra, uint32_t baseLevel, uint32_t levelCount, void **out_view);
 void nvmtl_vk_image_view_destroy(void *view);
 int  nvmtl_vk_bind_texture_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view);
+int  nvmtl_vk_bind_texture_view_fbloop(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view);
+void nvmtl_vk_cmd_clear_fbloop_slots(nvk_cmdbuf *c);
+void nvmtl_vk_cmd_replace_texture_view(nvk_cmdbuf *c, void *old_view, void *new_view);
 int  nvmtl_vk_image_write_region_level(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
                                        uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level);
 int  nvmtl_vk_image_read_region_level(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes,
@@ -528,6 +534,7 @@ void nvmtl_vk_dlss_fg_destroy(void *feature);
 int nvmtl_vk_cmd_blit_convert(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uint32_t ss, uint32_t sx, uint32_t sy,
                               nvk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
 void nvmtl_vk_buffer_destroy(nvk_buffer *b);
+void nvmtl_vk_buffer_destroy_surface(nvk_buffer *b, const void *surface);
 int nvmtl_vk_buffer_readback(nvk_buffer *b, size_t off, size_t len, void *dst);
 void nvmtl_vk_image_destroy(nvk_image *i);
 // Finish any in-flight asynchronous texture upload to this image (NVMTL_ASYNC_TEX_UPLOAD) before its memory
@@ -542,6 +549,7 @@ int nvmtl_vk_image_create_private_target(uint32_t w, uint32_t h, uint32_t vkfmt,
                                          int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out);
 int nvmtl_vk_ipark_put(nvk_image *img);
 void nvmtl_vk_cmd_tex_barrier(nvk_cmdbuf *c);
+void nvmtl_vk_cmd_fbloop_barrier(nvk_cmdbuf *c);
 typedef struct { void *mem; void *map; size_t size; uint32_t memtype; int host_visible; } nvk_heap;
 int  nvmtl_vk_heap_create(size_t size, int host_visible, nvk_heap *out);
 void nvmtl_vk_image_parked(nvk_image *i);     /* the image went to a park for reuse (alive, recyclable) */
@@ -582,6 +590,8 @@ int nvmtl_vk_cmd_copy_buffer(nvk_cmdbuf *c, nvk_buffer *src, size_t srcOff, nvk_
 
 int nvmtl_vk_cmd_copy_image(nvk_cmdbuf *c, nvk_image *src, uint32_t sx, uint32_t sy,
                         nvk_image *dst, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
+int nvmtl_vk_cmd_copy_image_rect(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst,
+                                 uint32_t x, uint32_t y, uint32_t w, uint32_t h, int dst_for_pass);
 
 void nvmtl_vk_copy_aspect_override(uint32_t aspect, uint32_t bpp);
 int nvmtl_vk_cmd_copy_buffer_to_image_level_layer(nvk_cmdbuf *c, nvk_buffer *b, size_t off, uint32_t row_bytes, nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer);

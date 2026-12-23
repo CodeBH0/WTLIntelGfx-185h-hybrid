@@ -213,16 +213,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('headers', type=Path, help='Vulkan-Headers/include')
     parser.add_argument('runtime', type=Path, help='XeGfx bundle Contents/MacOS with ANV, libdrm and translator')
-    parser.add_argument('output', type=Path, help='new output directory')
     args = parser.parse_args()
-    args.output.mkdir(parents=True)
+    output = ROOT / 'out' / 'Metal'
+    if output.is_symlink() or output.parent.is_symlink():
+        parser.error('Metal build output must stay inside the checkout')
+    output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='xegfx-metal-') as temp:
         source = Path(temp)
         shutil.copytree(ROOT / 'plugin', source / 'plugin')
         (source / 'userland/tools').mkdir(parents=True)
         shutil.copy2(ROOT / 'userland/tools/mtlprobe.m', source / 'userland/tools/mtlprobe.m')
         isolate_plugin(source)
-        build_userland(source, args.headers.resolve(), args.output.resolve(), args.runtime.resolve())
+        # Publish only after signature verification. Keep the previous build on failure.
+        with tempfile.TemporaryDirectory(dir=output) as staging:
+            stage = Path(staging)
+            build_userland(source, args.headers.resolve(), stage, args.runtime.resolve())
+            bundle = output / f'{PLUGIN}.bundle'
+            if bundle.exists():
+                shutil.rmtree(bundle)
+            for artifact in stage.iterdir():
+                artifact.replace(output / artifact.name)
+    print(bundle)
 
 
 if __name__ == '__main__':

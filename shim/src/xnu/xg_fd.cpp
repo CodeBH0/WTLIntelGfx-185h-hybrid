@@ -129,21 +129,33 @@ xg_fd_ioctl_errno(int e)
 }
 
 /* syncobj waits take absolute CLOCK_MONOTONIC deadlines; on Darwin that clock is calendar time minus kern.boottime,
- * seconds apart from the shim's ktime (mach_absolute_time) and slewed with the calendar, so rebase each call */
+ * seconds apart from the shim's ktime (mach_absolute_time) and slewed with the calendar. Cache kern.boottime for 1 s
+ * to avoid walking the global sysctl tree on every drm_syncobj_wait at 165 Hz while still reading live calendar time. */
 static int64_t
 xg_fd_mono_minus_ktime(void)
 {
-	struct timeval bt;
-	size_t len = sizeof(bt);
+	static int64_t bt_total_us_cached;
+	static uint64_t bt_stamp_ns;
 	clock_sec_t s;
 	clock_usec_t us;
-	uint64_t abs, abs_ns;
+	uint64_t abs, abs_ns, stamp;
+	int64_t bt_us;
 
-	if (sysctlbyname("kern.boottime", &bt, &len, NULL, 0) != 0)
-		return (0);
 	clock_get_calendar_absolute_and_microtime(&s, &us, &abs);
 	absolutetime_to_nanoseconds(abs, &abs_ns);
-	return (((int64_t)s - bt.tv_sec) * 1000000000LL + ((int64_t)us - bt.tv_usec) * 1000LL - (int64_t)abs_ns);
+	stamp = __atomic_load_n(&bt_stamp_ns, __ATOMIC_ACQUIRE);
+	if (stamp == 0 || abs_ns < stamp || abs_ns - stamp >= 1000000000ULL) {
+		struct timeval bt;
+		size_t len = sizeof(bt);
+		if (sysctlbyname("kern.boottime", &bt, &len, NULL, 0) != 0)
+			return (0);
+		bt_us = (int64_t)bt.tv_sec * 1000000LL + (int64_t)bt.tv_usec;
+		__atomic_store_n(&bt_total_us_cached, bt_us, __ATOMIC_RELAXED);
+		__atomic_store_n(&bt_stamp_ns, abs_ns ? abs_ns : 1ULL, __ATOMIC_RELEASE);
+	} else {
+		bt_us = __atomic_load_n(&bt_total_us_cached, __ATOMIC_RELAXED);
+	}
+	return (((int64_t)s * 1000000LL + (int64_t)us - bt_us) * 1000LL - (int64_t)abs_ns);
 }
 
 static void
@@ -289,12 +301,14 @@ xg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg)
 		return (ENOTTY);
 	if (len > sizeof(small) && (buf = (char *)IOMalloc(len)) == NULL)
 		return (ENOMEM);
-	bzero(buf, len > sizeof(small) ? len : sizeof(small));
 	error = 0;
 	if ((cmd & IOC_IN) && len != 0)
 		error = copyin((user_addr_t)uarg, buf, len);
-	else if ((cmd & IOC_VOID) && len == 0)
-		*(user_addr_t *)buf = (user_addr_t)uarg;
+	else {
+		bzero(buf, len ? len : sizeof(user_addr_t));
+		if ((cmd & IOC_VOID) && len == 0)
+			*(user_addr_t *)buf = (user_addr_t)uarg;
+	}
 	if (error == 0) {
 		xg_fd_wait_save sv;
 

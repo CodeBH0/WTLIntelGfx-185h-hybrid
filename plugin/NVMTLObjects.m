@@ -17,6 +17,7 @@ void nvlog_every(const char *fmt, ...);   // a periodic census line, never dropp
 #import <objc/message.h>
 #include <execinfo.h>
 #include <dlfcn.h>
+#include <mach/mach_vm.h>
 static int nvmtl_trace_on(void);
 static void nvmtl_trace_poll(void);
 // NVMTL_CB_TIME=1 or /private/var/run/nvmtl-cbtime-<pid>: one line per command buffer with its host and GPU timeline,
@@ -476,21 +477,25 @@ static inline uint8_t nvmtl_rs_is_copy_cand(__unsafe_unretained id o) {
     Class c = object_getClass(o);
     if (c == clsTex) {
         __unsafe_unretained NVMTLTexture *t = (NVMTLTexture *)o;
-        return (t->_backBuf || (t->_parent && t->_parent->_backBuf)) ? 1 : 0;
+        __unsafe_unretained NVMTLBuffer *b = t->_backBuf ?: (t->_parent ? t->_parent->_backBuf : nil);
+        return b ? ((b->_hostPtr && !b->_hostImmutable && !b->_hostReadOnly) ? 3u : 1u) : 0u;
     }
     if (c == clsRps || c == clsSmp || c == clsCps) return 0;
     if (c == clsBuf) {
         __unsafe_unretained NVMTLBuffer *b = (NVMTLBuffer *)o;
-        return ((!b->_hostImmutable && b->_hostPtr) ? 2u : 0u) | (b->_shadow.map ? 1u : 0u);
+        return ((b->_hostPtr && !b->_hostImmutable && !b->_hostReadOnly) ? 2u : 0u) |
+               ((b->_shadow.map || (b->_hostPtr && !b->_hostImmutable && b->_hostReadOnly)) ? 1u : 0u);
     }
     if (c == clsPin) return 1;
     if ([o isKindOfClass:clsBuf]) {
         __unsafe_unretained NVMTLBuffer *b = (NVMTLBuffer *)o;
-        return ((!b->_hostImmutable && b->_hostPtr) ? 2u : 0u) | (b->_shadow.map ? 1u : 0u);
+        return ((b->_hostPtr && !b->_hostImmutable && !b->_hostReadOnly) ? 2u : 0u) |
+               ((b->_shadow.map || (b->_hostPtr && !b->_hostImmutable && b->_hostReadOnly)) ? 1u : 0u);
     }
     if ([o isKindOfClass:clsTex]) {
         __unsafe_unretained NVMTLTexture *t = (NVMTLTexture *)o;
-        return (t->_backBuf || (t->_parent && t->_parent->_backBuf)) ? 1 : 0;
+        __unsafe_unretained NVMTLBuffer *b = t->_backBuf ?: (t->_parent ? t->_parent->_backBuf : nil);
+        return b ? ((b->_hostPtr && !b->_hostImmutable && !b->_hostReadOnly) ? 3u : 1u) : 0u;
     }
     return (clsPin && [o isKindOfClass:clsPin]) ? 1 : 0;
 }
@@ -1251,6 +1256,17 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
           st ? "read/write" : "read", (unsigned long)offset, (__bridge void *)t);
     return t;
 }
+// The caller owns imported pages until its deallocator runs. Buffer retirement
+// clears the handle immediately, but Vulkan may hold the import beyond that.
+@interface NVMTLHostLease : NSObject {
+@public void (^releaseBytes)(void *, NSUInteger);
+    void *bytes;
+    NSUInteger length;
+}
+@end
+@implementation NVMTLHostLease
+- (void)dealloc { if (releaseBytes) releaseBytes(bytes, length); }
+@end
 @implementation NVMTLBuffer
 @dynamic sparseBufferTier;
 - (IOSurfaceRef)iosurface { return NULL; }
@@ -1262,6 +1278,29 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
         nvlog("newTiledTextureWithDescriptor: %lux%lu bpr %lu off %lu: no linear view and no CPU copy (buffer %lu B) -> nil",
               (unsigned long)d.width, (unsigned long)d.height, (unsigned long)bpr, (unsigned long)offset, (unsigned long)_b.size);
         return nil; }
+    // A one-time copy goes stale when the caller rewrites the bytes in place (the cursor's clear square on Intel, I-119),
+    // so read-only views get a buffer of our own that is refilled from the caller's bytes at every submission.
+    const NSUInteger ru = d.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
+    if (d.usage != MTLTextureUsageUnknown && !ru && !getenv("NVMTL_NO_TILED_RESYNC")) {
+        NVMTLBuffer *s = [NVMTLBuffer new];
+        const size_t n = MIN((size_t)bpr * d.height, _b.size - offset);
+        if (s && !nvmtl_vk_buffer_create(n, 1, &s->_b) && s->_b.map) {
+            s->_storage = MTLStorageModeShared;
+            memcpy(s->_b.map, (char *)base + offset, n);
+            s->_hostPtr = (char *)base + offset; s->_hostLen = n;
+            s->_hostReadOnly = 1;
+            if (self->_hostImmutable) s->_hostImmutable = 1;
+            NVMTLBuffer *src = self;   // the caller's bytes live as long as the stand-in does
+            s->_hostDealloc = ^(void *p, NSUInteger l) { (void)p; (void)l; (void)src; };
+            MTLTextureDescriptor *sd = [d copy]; sd.mipmapLevelCount = 1; sd.sampleCount = 1; sd.arrayLength = 1; sd.depth = 1;
+            id<MTLTexture> v = [s newTextureWithDescriptor:sd offset:0 bytesPerRow:bpr];
+            { static int said; if (said++ < 4) nvlog("newTiledTextureWithDescriptor: linear view refused (fmt %lu %lux%lu bpr %lu off %lu, buffer %lu B, usage 0x%lx) -> %s",
+                  (unsigned long)d.pixelFormat, (unsigned long)d.width, (unsigned long)d.height, (unsigned long)bpr, (unsigned long)offset,
+                  (unsigned long)_b.size, (unsigned long)d.usage,
+                  v ? "view of a stand-in resynced at every submission" : "stand-in view also REFUSED, copied texture"); }
+            if (v) return v;
+        }
+    }
     MTLTextureDescriptor *cd = [d copy]; cd.storageMode = MTLStorageModeShared;
     id<MTLTexture> c = [[self device] newTextureWithDescriptor:cd];
     if (c) [c replaceRegion:MTLRegionMake2D(0, 0, d.width, d.height) mipmapLevel:0 withBytes:(char *)base + offset bytesPerRow:bpr];
@@ -1352,13 +1391,23 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_b.buf && nvmtl_trace_on()) nvtrace("BUFFREE 0x%llx len %zu", (unsigned long long)nvmtl_vk_buffer_address(&_b), _b.size);
     for (uint32_t k = 0; k < _nbpk; k++) nvmtl_vk_image_destroy(&_bpk[k].img);
     free(_bpk); _bpk = NULL; _nbpk = 0;
-    nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
+    NVMTLHostLease *lease = nil;
+    if (_hostDealloc) {
+        lease = [NVMTLHostLease new];
+        lease->releaseBytes = _hostDealloc;
+        lease->bytes = _hostPtr ?: (_shadow.imported ? _shadow.map : _b.map);
+        lease->length = _hostLen ?: _b.size;
+        _hostDealloc = nil;
+    }
+    if (lease && _b.imported) nvmtl_vk_buffer_destroy_surface(&_b, (__bridge const void *)lease);
+    else nvmtl_vk_buffer_retire(&_b);
+    if (lease && _shadow.imported) nvmtl_vk_buffer_destroy_surface(&_shadow, (__bridge const void *)lease);
+    else if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
     if (_swc) { nvmtl_swc_free((nvmtl_swc *)_swc); free(_swc); _swc = NULL; }
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
                     [h nvmtlReleaseSubAllocation:c]; }
-    if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
-                        d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
+}
 - (MTLStorageMode)storageMode { return _storage; }
 - (void *)contents { nvmtl_buf_settle(self); if (_swc && _hostPtr) return _hostPtr; return _shadow.map ? _shadow.map : (_hostPtr ? _hostPtr : _b.map); }
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
@@ -1828,8 +1877,14 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
         int can_park = !_ownView && !_swzView && !_sampledDepthView && !_resid && _i.img && !_i.sparse && _vramBuf.buf;
         if (!can_park && _i.img) { nvmtl_vk_image_dying_label(_label.UTF8String); nvmtl_vk_image_destroy(&_i); }
         if (!nvmtl_ic_put_ex(&_vramBuf, _i.w, _i.h, _i.fmt, _icA8, _icStex, _icRow, can_park ? &_i : NULL))
-            nvmtl_vk_buffer_destroy(&_vramBuf);
+            nvmtl_vk_buffer_destroy_surface(&_vramBuf, _surf);
         _vramOn = NO;
+    } else if (!_parent && _hostImg) {
+        int can_park = !_ownView && !_swzView && !_sampledDepthView && !_resid && _i.img && !_i.sparse && _hostPages.buf && _plane == 0;
+        if (!can_park && _i.img) { nvmtl_vk_image_dying_label(_label.UTF8String); nvmtl_vk_image_destroy(&_i); }
+        if (!nvmtl_ic_put_ex(&_hostPages, _i.w, _i.h, _i.fmt, _icA8, _icStex, _icRow, can_park ? &_i : NULL))
+            nvmtl_vk_buffer_destroy_surface(&_hostPages, _surf);
+        _hostImg = NO;
     } else if (!_parent) {
         nvmtl_vk_image_dying_label(_label.UTF8String); nvmtl_vk_image_destroy(&_i);
     }
@@ -1842,7 +1897,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
         }
     }
     if (_y422Surf) { CFRelease(_y422Surf); _y422Surf = NULL; }
-    if (!_parent) nvmtl_vk_host_pages_drop(&_hostPages);
+    if (!_parent) nvmtl_vk_host_pages_drop(&_hostPages, _surf);
     if (_surfOwned && _surf) CFRelease(_surf);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
@@ -2092,7 +2147,13 @@ static int nvmtl_wsdc_hit(uint32_t sid, uint32_t seed, size_t alloc_size, uint64
 static void nvmtl_wsdc_put(uint32_t sid, uint32_t seed, size_t alloc_size, uint64_t now);
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
     NVMTLTexture *r = _parent ? _parent : self;
-    if (!r->_surf || r->_hostImg) return YES;
+    if (!r->_surf) return YES;
+    if (r->_hostImg) {   // the GPU wrote the surface's pages themselves; a write lock only moves the seed for other processes
+        uint32_t seed = 0;
+        if (!nvmtl_noseed() && IOSurfaceLock(r->_surf, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(r->_surf, 0, &seed);
+        r->_surfSeed = seed ? seed : IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES;
+        return YES;
+    }
     @synchronized (nvmtl_surface_sync(r)) {
     if (![r nvmtlSurfaceCopyable]) { nvtrace("SURFOUT surf %u %ux%u NOT copyable", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h); return NO; }
     nvtrace("SURFOUT surf %u %ux%u vramOn %d t=%llu", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, (int)r->_vramOn,
@@ -4261,7 +4322,321 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     return c;
 }
 #define NVMTL_HZ_BLIT(src, dst) __attribute__((cleanup(nvmtl_hz_blit_close))) nvk_cmdbuf *hzblit_ = nvmtl_hz_blit_open(_cb, (id)(src), (id)(dst)); (void)hzblit_
+#define NVMTL_TL_ACTIVE 4
+static inline BOOL nvmtl_tile_alias(NVMTLTexture *tex, NVMTLTexture *root) {
+    if (!tex || !root) return NO;
+    NVMTLTexture *other = tex->_parent ?: tex;
+    return other == root || (other->_surf && root->_surf && other->_plane == root->_plane &&
+                             IOSurfaceGetID(other->_surf) == IOSurfaceGetID(root->_surf));
+}
+static inline int nvmtl_tl_find_shadow(NVMTLCommandBuffer *cb, NVMTLTexture *tex) {
+    if (!cb || !cb->_tlActiveN || !tex) return -1;
+    for (int i = 0; i < NVMTL_TL_ACTIVE; i++)
+        if (cb->_tlShadow[i] == tex) return i;
+    return -1;
+}
+static inline int nvmtl_tl_find_root(NVMTLCommandBuffer *cb, NVMTLTexture *root) {
+    if (!cb || !cb->_tlActiveN || !root) return -1;
+    for (int i = 0; i < NVMTL_TL_ACTIVE; i++)
+        if (cb->_tlShadow[i] && cb->_tlRoot[i] == root) return i;
+    return -1;
+}
+static inline int nvmtl_tl_find_alias(NVMTLCommandBuffer *cb, NVMTLTexture *tex) {
+    if (!cb || !cb->_tlActiveN || !tex) return -1;
+    for (int i = 0; i < NVMTL_TL_ACTIVE; i++)
+        if (cb->_tlShadow[i] && nvmtl_tile_alias(tex, cb->_tlRoot[i])) return i;
+    return -1;
+}
+static inline NVMTLTexture *nvmtl_tl_root_for_target(NVMTLCommandBuffer *cb, NVMTLTexture *target) {
+    if (!target) return nil;
+    int idx = nvmtl_tl_find_shadow(cb, target);
+    if (idx >= 0) return cb->_tlRoot[idx];
+    return target->_parent ?: target;
+}
+static inline void nvmtl_note_host_buf_write(NVMTLCommandBuffer *cb, id res) {
+    if (!cb || !res) return;
+    __unsafe_unretained NVMTLBuffer *b = nil;
+    if ([res isKindOfClass:[NVMTLBuffer class]]) b = (NVMTLBuffer *)res;
+    else if ([res isKindOfClass:[NVMTLTexture class]]) {
+        __unsafe_unretained NVMTLTexture *t = (NVMTLTexture *)res;
+        b = t->_backBuf ?: (t->_parent ? t->_parent->_backBuf : nil);
+    }
+    if (!b || !b->_hostPtr || b->_hostImmutable || b->_hostReadOnly || b->_shadow.map) return;
+    if (!cb->_hostWritten) cb->_hostWritten = [NSMutableSet new];
+    [cb->_hostWritten addObject:b];
+}
+static void nvmtl_rps_buf_writes(NVMTLRenderPipelineState *p, uint32_t out[2]) {
+    if (!p) { out[0] = 0xffffffffu; out[1] = 0xffffffffu; return; }
+    if (!__atomic_load_n(&p->_hzReady, __ATOMIC_ACQUIRE)) {
+        MTLRenderPipelineDescriptor *d = [p->_descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]] ? p->_descriptor : nil;
+        const nvmtl_hz_writes none = { 0, { 0, 0 }, { 0, 0 }, 1 };
+        const nvmtl_hz_writes v = d ? nvmtl_hz_fn_writes(d.vertexFunction) : kNVMTLHzAll;
+        const nvmtl_hz_writes f = !d ? kNVMTLHzAll : d.fragmentFunction ? nvmtl_hz_fn_writes(d.fragmentFunction) : none;
+        p->_hzBuf[0] = v.buf; p->_hzBuf[1] = f.buf; memcpy(p->_hzTex[0], v.tex, sizeof v.tex); memcpy(p->_hzTex[1], f.tex, sizeof f.tex);
+        nvmtl_hz_build_tmask(p->_hzTmask[0], &p->_hzTmaskOk[0], p->_p.gmask[0], p->_p.gmask_ok, p->_p.hz_heap_set[0], v.rtex, v.rtex_ok);
+        nvmtl_hz_build_tmask(p->_hzTmask[1], &p->_hzTmaskOk[1], p->_p.gmask[1], p->_p.gmask_ok, p->_p.hz_heap_set[1], f.rtex, f.rtex_ok);
+        __atomic_store_n(&p->_hzReady, 1, __ATOMIC_RELEASE);
+    }
+    out[0] = p->_hzBuf[0];
+    out[1] = p->_hzBuf[1];
+}
+static uint32_t nvmtl_cps_buf_writes(NVMTLComputePipelineState *ps) {
+    if (!ps) return 0xffffffffu;
+    if (!__atomic_load_n(&ps->_hzReady, __ATOMIC_ACQUIRE)) {
+        const nvmtl_hz_writes f = nvmtl_hz_fn_writes(ps->_function);
+        ps->_hzBuf = f.buf; memcpy(ps->_hzTex, f.tex, sizeof f.tex);
+        nvmtl_hz_build_tmask(ps->_hzTmask, &ps->_hzTmaskOk, ps->_p.bmask, ps->_p.bmask_ok, ps->_p.hz_heap_set[0], f.rtex, f.rtex_ok);
+        __atomic_store_n(&ps->_hzReady, 1, __ATOMIC_RELEASE);
+    }
+    return ps->_hzBuf;
+}
+static int nvmtl_self_snap_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_NO_SELF_SNAP");
+        on = (nvmtl_vk_vendor() == 0x8086) && !(e && e[0] == '1');
+    }
+    return on;
+}
+// On Intel Xe-LPG the render cache is not coherent with the sampler cache when a pass samples its own colour target.
+// Keep one private snapshot texture per root target, populated lazily only when a pass actually self-samples.
+static NVMTLTexture *nvmtl_self_snap(NVMTLTexture *root, NVMTLTexture *target) {
+    if (!root || !target) return nil;
+    nvk_image *ti = nvmtl_tex_nvi(target);
+    if (!ti || !ti->w || !ti->h) return nil;
+    static NSMapTable *map;
+    static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&lk);
+    if (!map) map = [NSMapTable weakToStrongObjectsMapTable];
+    NVMTLTexture *snap = [map objectForKey:root];
+    os_unfair_lock_unlock(&lk);
+    if (snap) {
+        nvk_image *si = nvmtl_tex_nvi(snap);
+        if (si && si->img && si->w == ti->w && si->h == ti->h && snap.pixelFormat == target.pixelFormat)
+            return snap;
+    }
+    id<MTLDevice> dev = [target device] ?: (id<MTLDevice>)gNVMTLMainDevice;
+    if (!dev) return nil;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat width:ti->w height:ti->h mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModePrivate;
+    NVMTLTexture *fresh = (NVMTLTexture *)[dev newTextureWithDescriptor:td];
+    if (!fresh) return nil;
+    static _Atomic unsigned made;
+    const unsigned k = atomic_fetch_add(&made, 1) + 1;
+    if (!(k & (k - 1)) || k <= 4)
+        nvlog("self-snap: target %ux%u fmt %lu reads coherent snapshot (%u allocated)", ti->w, ti->h, (unsigned long)target.pixelFormat, k);
+    os_unfair_lock_lock(&lk);
+    NVMTLTexture *existing = [map objectForKey:root];
+    if (existing) {
+        nvk_image *ei = nvmtl_tex_nvi(existing);
+        if (ei && ei->img && ei->w == ti->w && ei->h == ti->h && existing.pixelFormat == target.pixelFormat) {
+            os_unfair_lock_unlock(&lk);
+            return existing;
+        }
+    }
+    [map setObject:fresh forKey:root];
+    os_unfair_lock_unlock(&lk);
+    return fresh;
+}
+static BOOL nvmtl_fbloop_on(void) {
+    if (!nvmtl_vk_fbloop_supported()) return NO;
+    static BOOL isWS, envOn;
+    static _Atomic uint64_t nextPoll;
+    static _Atomic int wsOn;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *pn = getprogname();
+        isWS = (pn && !strcmp(pn, "WindowServer") && nvmtl_vk_vendor() == 0x8086);
+        const char *e = getenv("NVMTL_FB_LOOP");
+        envOn = (e && e[0] == '1');
+    });
+    if (envOn) return YES;
+    if (!isWS) return NO;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    uint64_t due = atomic_load_explicit(&nextPoll, memory_order_relaxed);
+    if (now >= due && atomic_compare_exchange_strong(&nextPoll, &due, now + 250000000ull)) {
+        const int on = nvmtl_ws_opt_on("fbloop");
+        const int prev = atomic_exchange_explicit(&wsOn, on, memory_order_relaxed);
+        if (on != prev) nvlog("opt: fbloop %s", on ? "ON" : "OFF");
+    }
+    return atomic_load_explicit(&wsOn, memory_order_relaxed) != 0;
+}
+static inline int nvmtl_cb_snap_find(NVMTLCommandBuffer *cb, NVMTLTexture *tRoot) {
+    if (!cb || !cb->_snapAny || !tRoot) return -1;
+    for (int i = 0; i < 8; i++)
+        if (cb->_snapValid[i] && cb->_snapRoot[i] == tRoot) return i;
+    return -1;
+}
+void nvmtl_cb_snap_invalidate(NVMTLCommandBuffer *cb, BOOL drop_refs) {
+    if (!cb) return;
+    cb->_snapAny = 0;
+    for (int i = 0; i < 8; i++) {
+        cb->_snapValid[i] = 0;
+        cb->_snapDirty[i] = 0;
+        if (drop_refs) {
+            cb->_snapRoot[i] = nil;
+            cb->_snapTex[i] = nil;
+        }
+    }
+}
+static inline void nvmtl_cb_snap_invalidate_tex(NVMTLCommandBuffer *cb, NVMTLTexture *tex) {
+    if (!cb || !cb->_snapAny || !tex) return;
+    uint8_t any = 0;
+    for (int i = 0; i < 8; i++) {
+        if (!cb->_snapValid[i]) continue;
+        if (nvmtl_tile_alias(tex, cb->_snapRoot[i])) {
+            cb->_snapValid[i] = 0;
+            cb->_snapDirty[i] = 0;
+        } else {
+            any = 1;
+        }
+    }
+    cb->_snapAny = any;
+}
+static inline void nvmtl_cb_snap_mark_dirty(NVMTLCommandBuffer *cb, NVMTLTexture *tRoot,
+                                            uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    if (!cb || !cb->_snapAny || !tRoot || x1 <= x0 || y1 <= y0) return;
+    const int s = nvmtl_cb_snap_find(cb, tRoot);
+    if (s < 0) return;
+    if (!cb->_snapDirty[s]) {
+        cb->_snapX0[s] = x0; cb->_snapY0[s] = y0; cb->_snapX1[s] = x1; cb->_snapY1[s] = y1;
+        cb->_snapDirty[s] = 1;
+    } else {
+        if (x0 < cb->_snapX0[s]) cb->_snapX0[s] = x0;
+        if (y0 < cb->_snapY0[s]) cb->_snapY0[s] = y0;
+        if (x1 > cb->_snapX1[s]) cb->_snapX1[s] = x1;
+        if (y1 > cb->_snapY1[s]) cb->_snapY1[s] = y1;
+    }
+}
+static inline BOOL nvmtl_snap_slot_used(const nvk_pipeline *p, uint32_t stage, uint64_t mask, BOOL high) {
+    if (!mask && !high) return NO;
+    if (!p || !p->gmask_ok || p->hz_heap_set[stage] || high) return YES;
+    const uint64_t used = (p->gmask[stage][0] >> 32) | (p->gmask[stage][1] << 32);
+    return (mask & used) != 0;
+}
 @implementation NVMTLRenderCommandEncoder
+- (BOOL)nvmtlSelfSampleEligible:(NVMTLTexture *)nt targetRoot:(NVMTLTexture *)tRoot {
+    if (!_target || !nt || !tRoot) return NO;
+    if (nt->_stex || (nt->_usage & MTLTextureUsageShaderWrite) || nt->_hasSwz || nt->_tbView ||
+        nt->_baseLevel || nt->_baseSlice || _target->_hasSwz || _target->_tbView ||
+        _target->_baseLevel || _target->_baseSlice || _pass.ds || _resolve ||
+        _pass.col_level[0] || _pass.col_layer[0] || !_pass.col[0] ||
+        _pass.col[0]->samples > 1 || _pass.col[0]->layers > 1 || _pass.col[0]->mips > 1 ||
+        _pass.col[0]->mtl_type == 7 || nt.width != _target.width || nt.height != _target.height ||
+        nt.pixelFormat != _target.pixelFormat)
+        return NO;
+    for (unsigned j = 1; j < NVMTL_NCOL; j++) if (_pass.col[j]) return NO;
+    return YES;
+}
+- (NVMTLTexture *)nvmtlEnsureSelfSnap:(NVMTLTexture *)nt targetRoot:(NVMTLTexture *)tRoot {
+    if (!nvmtl_self_snap_on() || ![self nvmtlSelfSampleEligible:nt targetRoot:tRoot]) return nil;
+    NVMTLTexture *sn = _snap ?: nvmtl_self_snap(tRoot, _target);
+    if (!sn) return nil;
+    nvk_image *ti = nvmtl_tex_nvi(_target), *sni = nvmtl_tex_nvi(sn);
+    if (!ti || !sni || !ti->img || !sni->img || ti->w != sni->w || ti->h != sni->h) return nil;
+    nvmtl_retain_resource(_cb, sn);
+    if (!_snap) _snapSyncPending = YES;
+    _snap = sn;
+    if (_tlSlot1 && _tlSlot1 <= 8) _cb->_tlSidHeavy[_tlSlot1 - 1] = 1;
+    return _snap;
+}
+- (BOOL)nvmtlSyncSelfSnapIfNeeded {
+    if (!_snap || !_target || !_cb) return YES;
+    const nvk_pipeline *pp = _ps ? &_ps->_p : NULL;
+    if (!nvmtl_snap_slot_used(pp, 1, _fSnapMask, _snapBoundHigh) &&
+        !nvmtl_snap_slot_used(pp, 0, _vSnapMask, _snapBoundHigh))
+        return YES;
+    NVMTLTexture *tRoot = nvmtl_tl_root_for_target(_cb, _target);
+    int slot = nvmtl_cb_snap_find(_cb, tRoot);
+    const BOOL full = (slot < 0 || _cb->_snapTex[slot] != _snap);
+    if (!full && !((_snapSyncPending || _snapNeedBarrier) && _cb->_snapDirty[slot])) {
+        _snapSyncPending = NO;
+        _snapNeedBarrier = NO;
+        return YES;
+    }
+    nvk_image *ti = nvmtl_tex_nvi(_target), *sni = nvmtl_tex_nvi(_snap);
+    if (!ti || !sni || !ti->img || !sni->img || ti->w != sni->w || ti->h != sni->h) {
+        _snapSyncPending = NO;
+        _snapNeedBarrier = NO;
+        return YES;
+    }
+    static _Atomic unsigned snapSyncs, snapPartials, snapClears;
+    if (full && !_begun && !(_pass.load & (NVMTL_LOAD_COLOUR(0) | NVMTL_DISCARD_COLOUR(0)))) {
+        if (nvmtl_vk_cmd_clear_image(&_cb->_c, sni, _pass.clear[0]) ||
+            nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, sni, 0)) {
+            nvlog("self-snap: clear snapshot failed");
+            return NO;
+        }
+        _snapClearedForPass = YES;
+        atomic_fetch_add_explicit(&snapClears, 1, memory_order_relaxed);
+    } else {
+        uint32_t cx = 0, cy = 0, cw = ti->w, ch = ti->h;
+        BOOL isPartial = NO;
+        if (!full) {
+            uint32_t x0 = _cb->_snapX0[slot] < ti->w ? _cb->_snapX0[slot] : ti->w;
+            uint32_t y0 = _cb->_snapY0[slot] < ti->h ? _cb->_snapY0[slot] : ti->h;
+            uint32_t x1 = _cb->_snapX1[slot] < ti->w ? _cb->_snapX1[slot] : ti->w;
+            uint32_t y1 = _cb->_snapY1[slot] < ti->h ? _cb->_snapY1[slot] : ti->h;
+            if (x1 <= x0 || y1 <= y0) {
+                _cb->_snapDirty[slot] = 0;
+                _snapSyncPending = NO;
+                _snapNeedBarrier = NO;
+                return YES;
+            }
+            cx = x0; cy = y0; cw = x1 - x0; ch = y1 - y0;
+            isPartial = (cx || cy || cw < ti->w || ch < ti->h);
+        }
+        const BOOL wasBegun = _begun;
+        if (wasBegun) {
+            uint32_t keep = 0;
+            for (unsigned j = 0; j < _passSig.ncol; ++j)
+                if (_passSig.cfmts[j]) keep |= NVMTL_LOAD_COLOUR(j);
+            if (_passSig.has_depth) keep |= NVMTL_LOAD_DEPTH;
+            if (_ps && _ps->_p.has_stencil) keep |= NVMTL_LOAD_STENCIL;
+            const BOOL visibility = _visActive || _visPending;
+            [self nvmtlCloseVisibility];
+            nvmtl_vk_cmd_end_render(&_cb->_c);
+            _begun = NO;
+            _pass.load = (_pass.load & ~NVMTL_DISCARD_ALL) | keep;
+            _load = (_load & ~NVMTL_DISCARD_ALL) | keep;
+            _visPending = visibility;
+        } else if (nvmtl_tl_find_shadow(_cb, _target) < 0 && tRoot->_surf) {
+            nvmtl_surface_in_for_cb(_cb, _target);
+        }
+        const int rc = nvmtl_vk_cmd_copy_image_rect(&_cb->_c, ti, sni, cx, cy, cw, ch, 0);
+        if (wasBegun) {
+            NVMTLRenderPipelineState *ps = _ps;
+            if (ps) { [self setRenderPipelineState:ps]; if (!_begun) [self nvmtlBeginPassNow]; }
+        }
+        if (rc || (wasBegun && !_begun)) {
+            nvlog("self-snap: snapshot sync failed (rc=%d rect=%ux%u@%u,%u)", rc, cw, ch, cx, cy);
+            return NO;
+        }
+        if (isPartial) atomic_fetch_add_explicit(&snapPartials, 1, memory_order_relaxed);
+        const unsigned k = atomic_fetch_add_explicit(&snapSyncs, 1, memory_order_relaxed) + 1;
+        if (!(k & (k - 1)) && k >= 16)
+            nvlog("self-snap: %u syncs (%u partial, %u clear) last %ux%u of %ux%u",
+                  k, atomic_load_explicit(&snapPartials, memory_order_relaxed),
+                  atomic_load_explicit(&snapClears, memory_order_relaxed), cw, ch, ti->w, ti->h);
+    }
+    if (slot < 0) {
+        for (int i = 0; i < 8; i++) if (!_cb->_snapValid[i]) { slot = i; break; }
+        if (slot < 0) slot = (_cb->_snapNext++) & 7u;
+    }
+    _cb->_snapRoot[slot] = tRoot;
+    _cb->_snapTex[slot] = _snap;
+    _cb->_snapValid[slot] = 1;
+    _cb->_snapDirty[slot] = 0;
+    _cb->_snapAny = 1;
+    _snapSyncPending = NO;
+    _snapNeedBarrier = NO;
+    return YES;
+}
+- (void)nvmtlBarrierRefreshSnap {
+    if (!_snap && !_fbLoop) return;
+    _snapNeedBarrier = YES;
+}
 // NVMTL_HAZARD: end the pass, take a full barrier and begin it again with every attachment loaded (as a pipeline with
 // fewer attachments does). forceFull: this encoder keeps render passes from here on.
 // Framebuffer fetch emulated by copies (nvmtl_fetch_copy.h): the pass ends, the colour attachments this pipeline reads are
@@ -4381,6 +4756,37 @@ static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if
 // A tile function runs as a compute kernel between two render-pass segments (translator/src/native/tile_imageblock.rs): the pass so far
 // is ended with every attachment kept, one threadgroup per tile runs over the render area with the colour attachments bound as storage
 // images (the compute encoder's storage twins copy them in and out), and the pass resumes with those attachments loaded.
+- (BOOL)nvmtlRestoreTileTarget:(int)slotIdx copy:(BOOL)copy {
+    if (slotIdx < 0 || slotIdx >= NVMTL_TL_ACTIVE || !_cb->_tlShadow[slotIdx]) return NO;
+    NVMTLTexture *original = _cb->_tlSrc[slotIdx];
+    NVMTLTexture *shadow = _cb->_tlShadow[slotIdx];
+    if (_fbLoop) { nvmtl_vk_cmd_clear_fbloop_slots(&_cb->_c); _fbLoop = NO; _fbLoopDirty = NO; }
+    if (copy) nvmtl_tileload_flush_slot(_cb, slotIdx);
+    else {
+        if (_cb->_c.cb && shadow)
+            nvmtl_vk_cmd_replace_texture_view(&_cb->_c, nvmtl_tex_sampleview(shadow), original ? nvmtl_tex_sampleview(original) : NULL);
+        _cb->_tlShadow[slotIdx] = nil; _cb->_tlSrc[slotIdx] = nil; _cb->_tlRoot[slotIdx] = nil;
+        if (_cb->_tlActiveN) _cb->_tlActiveN--;
+        nvmtl_cb_snap_invalidate(_cb, NO);
+        _snapClearedForPass = NO;
+        if (_snap) _snapSyncPending = YES;
+    }
+    nvk_image *im = nvmtl_tex_nvi(original);
+    int a8 = 0;
+    uint32_t fmt = nvmtl_tex_attach_vkfmt(original, &a8);
+    if (_cb.error || nvmtl_vk_cmd_attachment_view_n(&_cb->_c, im, 0, 0, 0, 1, fmt, a8,
+            &_pass.colview[0], &_pass.colw[0], &_pass.colh[0])) {
+        _refused = YES;
+        [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+            userInfo:@{NSLocalizedDescriptionKey:@"Could not restore tile attachment"}]];
+        return NO;
+    }
+    _pass.col[0] = im;
+    _pass.colfmt[0] = fmt;
+    _target = _colTex[0] = original;
+    _hzFull = YES;
+    return YES;
+}
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
     if (!nvmtl_tile_on()) { nvmtl_tile_ignored("dispatchThreadsPerTile"); return; }
     NVMTLRenderPipelineState *tp = _tilePs;
@@ -4404,10 +4810,16 @@ static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if
         nvmtl_vk_cmd_end_render(&_cb->_c);
         nvmtl_hz_encoder_end(&_cb->_c);
         _begun = NO; _visPending = visibility;
-    } else if (nvmtl_vk_pass_kind(&_pass) == 2) {   // no draw yet: the pass's clears have to happen before the tile function reads the attachments
-        if (nvmtl_vk_cmd_empty_pass(&_cb->_c, &_pass)) nvlog("dispatchThreadsPerTile: the pass's clears FAILED");
+    } else if (nvmtl_vk_pass_kind(&_pass) == 2 ||
+               (nvmtl_vk_pass_kind(&_pass) == 0 && !(_pass.load & NVMTL_LOAD_COLOUR(0)))) {   // no draw yet: the pass's clears have to happen before the tile function reads the attachments
+        if (nvmtl_vk_cmd_empty_pass(&_cb->_c, &_pass)) {
+            [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:nil]];
+            return;
+        }
     }
     _pass.load = (_pass.load & ~NVMTL_DISCARD_ALL) | keep; _load = (_load & ~NVMTL_DISCARD_ALL) | keep;
+    int tlIdx = nvmtl_tl_find_shadow(_cb, _colTex[0]);
+    if (tlIdx >= 0 && ![self nvmtlRestoreTileTarget:tlIdx copy:YES]) return;
     NVMTLComputeCommandEncoder *ce = (NVMTLComputeCommandEncoder *)[_cb computeCommandEncoder];
     [ce setComputePipelineState:cps];
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) if (_colTex[i]) [ce setTexture:_colTex[i] atIndex:NVMTL_TILE_TEXTURE_BASE + i];
@@ -4421,6 +4833,8 @@ static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if
     for (NSNumber *k in _tileAs) [ce setAccelerationStructure:_tileAs[k] atBufferIndex:k.unsignedLongValue];
     [ce dispatchThreadgroups:MTLSizeMake((w + tw - 1) / tw, (h + th - 1) / th, 1) threadsPerThreadgroup:threadsPerTile];
     [ce endEncoding];
+    nvmtl_cb_snap_invalidate(_cb, NO);
+    if (_snap) _snapSyncPending = YES;
     if (_ps) [self setRenderPipelineState:_ps];   // the pass resumes with the attachments loaded
     nvlog("dispatchThreadsPerTile: %ux%u area, %ux%u tiles, %lu threads per tile", w, h, tw, th, (unsigned long)(threadsPerTile.width * threadsPerTile.height));
 }
@@ -4751,6 +5165,14 @@ static NSData *nvmtl_px_combo_intern(uint16_t vmask, const void *const v[16], ui
         nvmtl_retain_resource(_cb, selected);
         _lastRetainedPs = selected;
     }
+    if (__builtin_expect((_vHostMask | _fHostMask) != 0, 0)) {
+        uint32_t bw[2] = { 0xffffffffu, 0xffffffffu };
+        nvmtl_rps_buf_writes(selected, bw);
+        uint32_t vm = _vHostMask & bw[0];
+        while (vm) { uint32_t k = (uint32_t)__builtin_ctz(vm); vm &= vm - 1u; nvmtl_note_host_buf_write(_cb, _vbufAt[k]); }
+        uint32_t fm = _fHostMask & bw[1];
+        while (fm) { uint32_t k = (uint32_t)__builtin_ctz(fm); fm &= fm - 1u; nvmtl_note_host_buf_write(_cb, _fbufAt[k]); }
+    }
     if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;
     nvmtl_vk_cmd_bind_pipeline(&_cb->_c, &selected->_p);
     nvmtl_vk_cmd_bind_set(&_cb->_c, &selected->_p);
@@ -4818,7 +5240,14 @@ static NSData *nvmtl_px_combo_intern(uint16_t vmask, const void *const v[16], ui
         MTLClearColor cc = ca.clearColor;   // an A8 target keeps Metal's alpha in its red lane, its clear too
         _pass.clear[i][0] = ta8 ? (float)cc.alpha : (float)cc.red; _pass.clear[i][1] = (float)cc.green; _pass.clear[i][2] = (float)cc.blue; _pass.clear[i][3] = (float)cc.alpha;
         if (ta8 == 2) { _pass.clear[i][0] = (float)cc.alpha; _pass.clear[i][1] = (float)cc.red; _pass.clear[i][2] = (float)cc.green; _pass.clear[i][3] = (float)cc.blue; }   // ARGB8 stored as RGBA8
-        if (ca.loadAction == MTLLoadActionDontCare && nvmtl_dontcare_discards()) load |= NVMTL_DISCARD_COLOUR(i);
+        nvmtl_note_host_buf_write(cb, t);
+        if (ti->ipark_dirty) {
+            ti->ipark_dirty = 0;
+            if (ca.loadAction == MTLLoadActionDontCare || ca.loadAction == MTLLoadActionLoad) {
+                memset(_pass.clear[i], 0, sizeof _pass.clear[i]);
+                if (i == 0) memset(_clear, 0, sizeof _clear);
+            }
+        } else if (ca.loadAction == MTLLoadActionDontCare && nvmtl_dontcare_discards()) load |= NVMTL_DISCARD_COLOUR(i);
         else if (nvmtl_load_keeps(ca.loadAction)) load |= NVMTL_LOAD_COLOUR(i);
         if (cw < w) w = cw;
         if (ch < h) h = ch;
@@ -4992,11 +5421,24 @@ static inline int nvmtl_colour_twin_needed(__unsafe_unretained NVMTLRenderPipeli
     _cb->_c.hz_force_full = _hzFull; _cb->_c.hz_att_skip = _hzAttSkip;
     _cb->_c.skip_def_vp = _hasVP ? 1 : 0; _cb->_c.skip_def_sc = _hasSC ? 1 : 0;
     if (nvmtl_vk_cmd_begin_pass(&_cb->_c, &_pass, &p->_p)) {
+        if (nvmtl_tl_find_shadow(_cb, _target) >= 0)
+            [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:nil]];
         nvlog("encoder: begin render FAILED — nothing is recorded for this pipeline");
         if (_pass.sample_pattern.count) [self nvmtlSamplePositionError:@"sample positions: cannot begin requested render pass"];
         return NO;
     }
     _begun = YES; [self nvmtlBeginVisibility]; _passFmt = p->_p.cfmt; _passDepth = p->_p.has_depth; _passSamples = p->_p.samples; nvmtl_vk_pipeline_sig(&p->_p, &_passSig);
+    if (_target && !(_pass.load & (NVMTL_LOAD_COLOUR(0) | NVMTL_DISCARD_COLOUR(0)))) {
+        _fbLoopDirty = YES;
+        if (!_snapClearedForPass && _cb->_snapAny) {
+            NVMTLTexture *tRoot = nvmtl_tl_root_for_target(_cb, _target);
+            nvk_image *ti = nvmtl_tex_nvi(_target);
+            if (ti) nvmtl_cb_snap_mark_dirty(_cb, tRoot, 0, 0, ti->w, ti->h);
+        }
+        _snapClearedForPass = NO;
+    } else {
+        _fbLoopDirty = NO;
+    }
     if (_resolve) { NVMTLTexture *rs = _resolve->_parent ? _resolve->_parent : _resolve; if (rs->_surf) nvmtl_surf_dirty(_cb, rs); }
     nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
     if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
@@ -5005,16 +5447,56 @@ static inline int nvmtl_colour_twin_needed(__unsafe_unretained NVMTLRenderPipeli
     return YES;
 }
 - (BOOL)nvmtlEnsurePassBegun {
-    if (_begun) return YES;
     if (!_ps || _refused) return NO;
-    if (_psFnFor != _ps) {
-        _psFnFor = _ps;
-        _psVF = (NVMTLFunction *)_ps->_descriptor.vertexFunction;
-        _psFF = (NVMTLFunction *)_ps->_descriptor.fragmentFunction;
+    if (__builtin_expect(_snap != nil && (_fSnapMask || _vSnapMask || _snapBoundHigh), 0)) {
+        if (![self nvmtlSyncSelfSnapIfNeeded]) return NO;
     }
-    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   _psVF, _vbufAt, _vbufOff);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _psFF, _fbufAt, _fbufOff);
-    return [self nvmtlBeginPassNow];
+    if (!_begun) {
+        if (_psFnFor != _ps) {
+            _psFnFor = _ps;
+            _psVF = (NVMTLFunction *)_ps->_descriptor.vertexFunction;
+            _psFF = (NVMTLFunction *)_ps->_descriptor.fragmentFunction;
+        }
+        nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   _psVF, _vbufAt, _vbufOff);
+        nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _psFF, _fbufAt, _fbufOff);
+        if (![self nvmtlBeginPassNow]) return NO;
+    }
+    if (__builtin_expect(_fbLoop, 0)) {
+        if ((_fbLoopDirty || _snapNeedBarrier) && (_fSnapMask || _vSnapMask || _snapBoundHigh)) {
+            const nvk_pipeline *pp = &_ps->_p;
+            if (nvmtl_snap_slot_used(pp, 1, _fSnapMask, _snapBoundHigh) ||
+                nvmtl_snap_slot_used(pp, 0, _vSnapMask, _snapBoundHigh)) {
+                nvmtl_vk_cmd_fbloop_barrier(&_cb->_c);
+                _fbLoopDirty = NO;
+                _snapNeedBarrier = NO;
+                static _Atomic unsigned fbBars;
+                const unsigned k = atomic_fetch_add_explicit(&fbBars, 1, memory_order_relaxed) + 1;
+                if (!(k & (k - 1)) && k >= 16) nvlog("fbloop: %u in-pass barriers", k);
+            }
+        }
+        _fbLoopDirty = YES;
+    }
+    if (__builtin_expect(_cb->_snapAny && _target != nil, 0)) {
+        NVMTLTexture *tRoot = nvmtl_tl_root_for_target(_cb, _target);
+        if (nvmtl_cb_snap_find(_cb, tRoot) >= 0) {
+            uint32_t x0 = 0, y0 = 0, x1 = _pass.w, y1 = _pass.h;
+            if (_hasSC) {
+                const uint64_t sx1 = (uint64_t)_sc[0] + (uint64_t)_sc[2];
+                const uint64_t sy1 = (uint64_t)_sc[1] + (uint64_t)_sc[3];
+                x0 = _sc[0] < _pass.w ? _sc[0] : _pass.w;
+                y0 = _sc[1] < _pass.h ? _sc[1] : _pass.h;
+                x1 = sx1 < _pass.w ? (uint32_t)sx1 : _pass.w;
+                y1 = sy1 < _pass.h ? (uint32_t)sy1 : _pass.h;
+            }
+            nvmtl_cb_snap_mark_dirty(_cb, tRoot, x0, y0, x1, y1);
+        }
+    }
+    if (_tlSlot1 && _tlSlot1 <= 8) {
+        if (_cb->_tlSidDraws[_tlSlot1 - 1] < 0xFFFFu) _cb->_tlSidDraws[_tlSlot1 - 1]++;
+    }
+    if (__builtin_expect(_ps->_hzReady && (_ps->_hzBuf[0] || _ps->_hzBuf[1]), 0))
+        _cb->_c.shader_write_dirty = 1;
+    return YES;
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
     NVMTLRenderPipelineState *twinHold = nil;
@@ -5132,7 +5614,11 @@ static inline int nvmtl_colour_twin_needed(__unsafe_unretained NVMTLRenderPipeli
     __unsafe_unretained NVMTLBuffer *nb = (NVMTLBuffer *)b;
     if (!nb) { nvlog("setVertexBuffer: nil at index %lu", (unsigned long)i); return; }
     nvmtl_retain_resource(_cb, nb);
-    if (i < NVMTL_NBUFAT) { _vbufAt[i] = nb; _vbufOff[i] = off; }
+    if (i < NVMTL_NBUFAT) {
+        _vbufAt[i] = nb; _vbufOff[i] = off;
+        if (nb->_hostPtr && !nb->_hostImmutable && !nb->_hostReadOnly && !nb->_shadow.map) _vHostMask |= (1u << i);
+        else _vHostMask &= ~(1u << i);
+    }
     nvtrace_floats("VB", (unsigned long)i, (unsigned long)off, nb->_b.map, 24);
     if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("setVertexBuffer: bind FAILED");
 }
@@ -5146,7 +5632,11 @@ static inline int nvmtl_colour_twin_needed(__unsafe_unretained NVMTLRenderPipeli
     __unsafe_unretained NVMTLBuffer *nb = (NVMTLBuffer *)b;
     if (!nb) { nvlog("setFragmentBuffer: nil at index %lu", (unsigned long)i); return; }
     nvmtl_retain_resource(_cb, nb);
-    if (i < NVMTL_NBUFAT) { _fbufAt[i] = nb; _fbufOff[i] = off; }
+    if (i < NVMTL_NBUFAT) {
+        _fbufAt[i] = nb; _fbufOff[i] = off;
+        if (nb->_hostPtr && !nb->_hostImmutable && !nb->_hostReadOnly && !nb->_shadow.map) _fHostMask |= (1u << i);
+        else _fHostMask &= ~(1u << i);
+    }
     nvtrace_floats("FB", (unsigned long)i, (unsigned long)off, nb->_b.map, 16);
     if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_FRAGMENT, (uint32_t)i, &nb->_b, off)) nvlog("setFragmentBuffer: bind FAILED");
 }
@@ -5166,15 +5656,98 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         if (!_cb->_scratch) _cb->_scratch = [NSMutableArray new];
         [_cb->_scratch addObject:nb];
     }
-    if (i < NVMTL_NBUFAT && set == NVMTL_SET_VERTEX)        { _vbufAt[i] = nb; _vbufOff[i] = roff; }
-    else if (i < NVMTL_NBUFAT && set == NVMTL_SET_FRAGMENT) { _fbufAt[i] = nb; _fbufOff[i] = roff; }
+    if (i < NVMTL_NBUFAT && set == NVMTL_SET_VERTEX)        { _vbufAt[i] = nb; _vbufOff[i] = roff; _vHostMask &= ~(1u << i); }
+    else if (i < NVMTL_NBUFAT && set == NVMTL_SET_FRAGMENT) { _fbufAt[i] = nb; _fbufOff[i] = roff; _fHostMask &= ~(1u << i); }
 }
 - (void)setVertexBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_VERTEX]; }
 - (void)setFragmentBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_FRAGMENT]; }
+- (NVMTLTexture *)nvmtlTileSample:(NVMTLTexture *)nt slot:(int)slotIdx {
+    if (slotIdx < 0 || slotIdx >= NVMTL_TL_ACTIVE || !_cb->_tlShadow[slotIdx]) return nt;
+    NVMTLTexture *shadow = _cb->_tlShadow[slotIdx];
+    BOOL feedback = _target == shadow;
+    if (!feedback && !nt->_stex && !(nt->_usage & MTLTextureUsageShaderWrite) &&
+        !nt->_hasSwz && !nt->_tbView && nt.pixelFormat == shadow.pixelFormat &&
+        !nt->_baseLevel && !nt->_baseSlice && nt.width == shadow.width && nt.height == shadow.height) {
+        _cb->_tlUseSeq[slotIdx] = ++_cb->_tlUseClock;
+        return shadow;
+    }
+
+    // A copy must be outside the render pass. Preserve all live attachments on resume.
+    BOOL resume = _begun;
+    if (resume) {
+        uint32_t keep = 0;
+        for (unsigned j = 0; j < _passSig.ncol; ++j)
+            if (_passSig.cfmts[j]) keep |= NVMTL_LOAD_COLOUR(j);
+        if (_passSig.has_depth) keep |= NVMTL_LOAD_DEPTH;
+        if (_ps && _ps->_p.has_stencil) keep |= NVMTL_LOAD_STENCIL;
+        BOOL visibility = _visActive || _visPending;
+        [self nvmtlCloseVisibility];
+        nvmtl_vk_cmd_end_render(&_cb->_c);
+        _begun = NO;
+        _pass.load = (_pass.load & ~NVMTL_DISCARD_ALL) | keep;
+        _load = (_load & ~NVMTL_DISCARD_ALL) | keep;
+        _visPending = visibility;
+    }
+    if (feedback) {
+        // Before a lazy Clear there are no valid shadow pixels to copy.
+        // Restore the real attachment and let its original load action run.
+        if (![self nvmtlRestoreTileTarget:slotIdx copy:resume || (_pass.load & NVMTL_LOAD_COLOUR(0))]) return nil;
+    } else nvmtl_tileload_flush_slot(_cb, slotIdx);
+    if (resume) {
+        nvmtl_hz_restart_barrier(&_cb->_c, 1);
+        NVMTLRenderPipelineState *pipeline = _ps;
+        if (pipeline) [self setRenderPipelineState:pipeline];
+        if (!_begun) [self nvmtlBeginPassNow];
+        if (!_begun) { _refused = YES; return nil; }
+    }
+    return nt;
+}
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     __unsafe_unretained NVMTLTexture *nt = (NVMTLTexture *)t;
-    if (!nt) { nvlog("setVertexTexture: nil at index %lu", (unsigned long)i); return; }
+    if (!nt) {
+        if (i < 64) _vSnapMask &= ~(1ull << i);
+        nvlog("setVertexTexture: nil at index %lu", (unsigned long)i); return;
+    }
+    BOOL selfSnapped = NO, fbBound = NO;
+    if (_target) {
+        NVMTLTexture *tRoot = nvmtl_tl_root_for_target(_cb, _target);
+        if (nvmtl_tile_alias(nt, tRoot)) {
+            if (nvmtl_fbloop_on() && !_snap && [self nvmtlSelfSampleEligible:nt targetRoot:tRoot]) {
+                _fbLoop = YES;
+                if (_begun) _fbLoopDirty = YES;
+                fbBound = YES;
+                selfSnapped = YES;
+                if (_tlSlot1 && _tlSlot1 <= 8) _cb->_tlSidHeavy[_tlSlot1 - 1] = 1;
+            } else {
+                NVMTLTexture *sn = [self nvmtlEnsureSelfSnap:nt targetRoot:tRoot];
+                if (sn) { nt = sn; selfSnapped = YES; }
+                else _selfTex = YES;
+            }
+        }
+    }
+    if (selfSnapped) {
+        if (i < 64) _vSnapMask |= (1ull << i); else _snapBoundHigh = YES;
+    } else if (i < 64) {
+        _vSnapMask &= ~(1ull << i);
+    }
+    if (fbBound) {
+        nvmtl_retain_resource(_cb, _target);
+        if (nvmtl_vk_bind_texture_view_fbloop(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nvmtl_tex_sampleview(_target)))
+            nvlog("setVertexTexture(fbloop): bind FAILED");
+        return;
+    }
+    if (!selfSnapped && _cb->_tlActiveN) {
+        int tlIdx = nvmtl_tl_find_alias(_cb, nt);
+        if (tlIdx >= 0) {
+            nt = [self nvmtlTileSample:nt slot:tlIdx];
+            if (!nt) return;
+        }
+    }
     nvmtl_retain_resource(_cb, nt);
+    if (nt->_stex || (nt->_usage & MTLTextureUsageShaderWrite)) {
+        nvmtl_note_host_buf_write(_cb, nt);
+        nvmtl_tex_nvi(nt)->ipark_dirty = 0;
+    }
     nvmtl_surface_in_for_cb(_cb, nt);
     nvk_image *im = nvmtl_tex_nvi(nt);
     const int untracked = nvmtl_hz_untracked_tex(nt);
@@ -5232,8 +5805,50 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 }
 - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     __unsafe_unretained NVMTLTexture *nt = (NVMTLTexture *)t;
-    if (!nt) { nvlog("setFragmentTexture: nil at index %lu", (unsigned long)i); return; }
+    if (!nt) {
+        if (i < 64) _fSnapMask &= ~(1ull << i);
+        nvlog("setFragmentTexture: nil at index %lu", (unsigned long)i); return;
+    }
+    BOOL selfSnapped = NO, fbBound = NO;
+    if (_target) {
+        NVMTLTexture *tRoot = nvmtl_tl_root_for_target(_cb, _target);
+        if (nvmtl_tile_alias(nt, tRoot)) {
+            if (nvmtl_fbloop_on() && !_snap && [self nvmtlSelfSampleEligible:nt targetRoot:tRoot]) {
+                _fbLoop = YES;
+                if (_begun) _fbLoopDirty = YES;
+                fbBound = YES;
+                selfSnapped = YES;
+                if (_tlSlot1 && _tlSlot1 <= 8) _cb->_tlSidHeavy[_tlSlot1 - 1] = 1;
+            } else {
+                NVMTLTexture *sn = [self nvmtlEnsureSelfSnap:nt targetRoot:tRoot];
+                if (sn) { nt = sn; selfSnapped = YES; }
+                else _selfTex = YES;
+            }
+        }
+    }
+    if (selfSnapped) {
+        if (i < 64) _fSnapMask |= (1ull << i); else _snapBoundHigh = YES;
+    } else if (i < 64) {
+        _fSnapMask &= ~(1ull << i);
+    }
+    if (fbBound) {
+        nvmtl_retain_resource(_cb, _target);
+        if (nvmtl_vk_bind_texture_view_fbloop(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nvmtl_tex_sampleview(_target)))
+            nvlog("setFragmentTexture(fbloop): bind FAILED");
+        return;
+    }
+    if (!selfSnapped && _cb->_tlActiveN) {
+        int tlIdx = nvmtl_tl_find_alias(_cb, nt);
+        if (tlIdx >= 0) {
+            nt = [self nvmtlTileSample:nt slot:tlIdx];
+            if (!nt) return;
+        }
+    }
     nvmtl_retain_resource(_cb, nt);
+    if (nt->_stex || (nt->_usage & MTLTextureUsageShaderWrite)) {
+        nvmtl_note_host_buf_write(_cb, nt);
+        nvmtl_tex_nvi(nt)->ipark_dirty = 0;
+    }
     __unsafe_unretained NVMTLTexture *rt = nt->_parent ? nt->_parent : nt;
     if (rt->_surf) {
         nvmtl_surface_cpu_dump(rt);
@@ -5390,11 +6005,24 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         [self nvmtlVisibilityError:[NSString stringWithFormat:@"visibility: invalid byte offset %zu", (size_t)offset]]; return;
     }
     _visOffset = offset; _visPending = YES;
+    nvmtl_note_host_buf_write(_cb, _visBuf);
     [self nvmtlBeginVisibility];
 }
 - (void)endEncoding {
+    [self nvmtlEndRenderBody];
+    if (_tileOutput && !_refused) {
+        id<MTLBlitCommandEncoder> bl = [_cb blitCommandEncoder];
+        [bl copyFromTexture:_target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+            sourceSize:MTLSizeMake(_target.width,_target.height,1) toTexture:_tileOutput
+            destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+        [bl endEncoding];
+        _tileOutput = nil;
+    }
+}
+- (void)nvmtlEndRenderBody {
     _cb->_nEnd++;
-    _svFor=nil; _svKey=nil; _svSel=nil;   // nothing of this encoder's sampler choice outlives it
+    if (_fbLoop) { nvmtl_vk_cmd_clear_fbloop_slots(&_cb->_c); _fbLoop = NO; _fbLoopDirty = NO; }
+    _svFor=nil; _svKey=nil; _svSel=nil; _snap=nil; _selfTex=NO;   // nothing of this encoder's sampler choice outlives it
     if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
     [self nvmtlCloseVisibility];
     if (_begun) nvmtl_vk_cmd_end_render(&_cb->_c);
@@ -5455,8 +6083,14 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (_load & 1u) { static int said; if (!said++) nvlog("encoder: a Load pass with no draws — target left untouched"); return; }
     if (_target && nvmtl_vk_cmd_clear_image(&_cb->_c, [_target nvi], _clear))
         nvlog("encoder: clear-only pass FAILED");
-    else if (_target)
+    else if (_target) {
+        if (_cb->_snapAny) {
+            NVMTLTexture *tRoot = nvmtl_tl_root_for_target(_cb, _target);
+            nvk_image *ti = nvmtl_tex_nvi(_target);
+            if (ti) nvmtl_cb_snap_mark_dirty(_cb, tRoot, 0, 0, ti->w, ti->h);
+        }
         nvlog("encoder: clear-only pass (%.2f %.2f %.2f %.2f)", _clear[0], _clear[1], _clear[2], _clear[3]);
+    }
 }
 - (void)setViewport:(MTLViewport)v {
     nvtrace("VP %.4g %.4g %.4g %.4g z %.3g %.3g", v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
@@ -5799,30 +6433,160 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi withRange:(NSRange)r {
     for(NSUInteger k=0;k<r.length;k++) [self setVertexSamplerState:ss[k] lodMinClamp:lo[k] lodMaxClamp:hi[k] atIndex:r.location+k];
 }
-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u { nvmtl_retain_resource(_cb, r); nvmtl_hz_use(_cb, r, u); }
+- (void)nvmtlTileCheckUseResource:(id<MTLResource>)r {
+    if (!_cb->_tlActiveN || !r) return;
+    if (![(id)r isKindOfClass:[NVMTLTexture class]]) return;
+    int idx = nvmtl_tl_find_alias(_cb, (NVMTLTexture *)r);
+    if (idx < 0) return;
+    NVMTLTexture *shadow = _cb->_tlShadow[idx];
+    if (_begun) {
+        uint32_t keep = 0;
+        for (unsigned j = 0; j < _passSig.ncol; ++j)
+            if (_passSig.cfmts[j]) keep |= NVMTL_LOAD_COLOUR(j);
+        if (_passSig.has_depth) keep |= NVMTL_LOAD_DEPTH;
+        if (_ps && _ps->_p.has_stencil) keep |= NVMTL_LOAD_STENCIL;
+        const BOOL visibility = _visActive || _visPending;
+        [self nvmtlCloseVisibility];
+        nvmtl_vk_cmd_end_render(&_cb->_c);
+        _begun = NO;
+        _pass.load = (_pass.load & ~NVMTL_DISCARD_ALL) | keep;
+        _load = (_load & ~NVMTL_DISCARD_ALL) | keep;
+        _visPending = visibility;
+        if (_target == shadow) {
+            if (![self nvmtlRestoreTileTarget:idx copy:YES]) return;
+        } else nvmtl_tileload_flush_slot(_cb, idx);
+        nvmtl_hz_restart_barrier(&_cb->_c, 1);
+        NVMTLRenderPipelineState *pipeline = _ps;
+        if (pipeline) { [self setRenderPipelineState:pipeline]; if (!_begun) [self nvmtlBeginPassNow]; }
+    } else if (_target == shadow) {
+        (void)[self nvmtlRestoreTileTarget:idx copy:(_pass.load & NVMTL_LOAD_COLOUR(0)) != 0];
+    } else {
+        nvmtl_tileload_flush_slot(_cb, idx);
+    }
+}
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {
+    [self nvmtlTileCheckUseResource:r];
+    nvmtl_retain_resource(_cb, r); nvmtl_hz_use(_cb, r, u);
+    if (u & MTLResourceUsageWrite) {
+        nvmtl_note_host_buf_write(_cb, r);
+        if ([(id)r isKindOfClass:[NVMTLTexture class]]) {
+            nvmtl_tex_nvi((NVMTLTexture *)r)->ipark_dirty = 0;
+            if (_cb->_snapAny) {
+                nvmtl_cb_snap_invalidate_tex(_cb, (NVMTLTexture *)r);
+                if (_snap) _snapSyncPending = YES;
+            }
+        }
+        _cb->_c.shader_write_dirty = 1;
+    }
+}
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) nvmtl_use_heap(_cb, h[i]); }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n stages:(MTLRenderStages)st { nvtrace("USEHEAPS %lu stages %lu", (unsigned long)n, (unsigned long)st); for (NSUInteger i = 0; i < n; i++) [self useHeap:h[i] stages:st]; }
-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)st { nvmtl_retain_resource(_cb, r); nvmtl_hz_use(_cb, r, u); nvtrace("USERES %s %p usage %lu stages %lu", object_getClassName(r), (__bridge void *)r, (unsigned long)u, (unsigned long)st); }
-- (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i=0;i<n;i++) { nvmtl_retain_resource(_cb,r[i]); nvmtl_hz_use(_cb, r[i], u); } }
-- (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u stages:(MTLRenderStages)st { for (NSUInteger i=0;i<n;i++) { nvmtl_retain_resource(_cb,r[i]); nvmtl_hz_use(_cb, r[i], u); } nvtrace("USERES x%lu usage %lu stages %lu", (unsigned long)n, (unsigned long)u, (unsigned long)st); }
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)st {
+    [self nvmtlTileCheckUseResource:r];
+    nvmtl_retain_resource(_cb, r); nvmtl_hz_use(_cb, r, u);
+    if (u & MTLResourceUsageWrite) {
+        nvmtl_note_host_buf_write(_cb, r);
+        if ([(id)r isKindOfClass:[NVMTLTexture class]]) {
+            nvmtl_tex_nvi((NVMTLTexture *)r)->ipark_dirty = 0;
+            if (_cb->_snapAny) {
+                nvmtl_cb_snap_invalidate_tex(_cb, (NVMTLTexture *)r);
+                if (_snap) _snapSyncPending = YES;
+            }
+        }
+        _cb->_c.shader_write_dirty = 1;
+    }
+    nvtrace("USERES %s %p usage %lu stages %lu", object_getClassName(r), (__bridge void *)r, (unsigned long)u, (unsigned long)st);
+}
+- (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u {
+    for (NSUInteger i=0;i<n;i++) {
+        [self nvmtlTileCheckUseResource:r[i]];
+        nvmtl_retain_resource(_cb,r[i]); nvmtl_hz_use(_cb, r[i], u);
+        if (u & MTLResourceUsageWrite) {
+            nvmtl_note_host_buf_write(_cb, r[i]);
+            if ([(id)r[i] isKindOfClass:[NVMTLTexture class]]) {
+                nvmtl_tex_nvi((NVMTLTexture *)r[i])->ipark_dirty = 0;
+                if (_cb->_snapAny) {
+                    nvmtl_cb_snap_invalidate_tex(_cb, (NVMTLTexture *)r[i]);
+                    if (_snap) _snapSyncPending = YES;
+                }
+            }
+            _cb->_c.shader_write_dirty = 1;
+        }
+    }
+}
+- (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u stages:(MTLRenderStages)st {
+    for (NSUInteger i=0;i<n;i++) {
+        [self nvmtlTileCheckUseResource:r[i]];
+        nvmtl_retain_resource(_cb,r[i]); nvmtl_hz_use(_cb, r[i], u);
+        if (u & MTLResourceUsageWrite) {
+            nvmtl_note_host_buf_write(_cb, r[i]);
+            if ([(id)r[i] isKindOfClass:[NVMTLTexture class]]) {
+                nvmtl_tex_nvi((NVMTLTexture *)r[i])->ipark_dirty = 0;
+                if (_cb->_snapAny) {
+                    nvmtl_cb_snap_invalidate_tex(_cb, (NVMTLTexture *)r[i]);
+                    if (_snap) _snapSyncPending = YES;
+                }
+            }
+            _cb->_c.shader_write_dirty = 1;
+        }
+    }
+    nvtrace("USERES x%lu usage %lu stages %lu", (unsigned long)n, (unsigned long)u, (unsigned long)st);
+}
 - (void)useHeap:(id<MTLHeap>)h { nvmtl_use_heap(_cb, h); }
 - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st { (void)st; nvmtl_use_heap(_cb, h); }
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
-- (void)textureBarrier { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_tex_barrier(&_cb->_c); }
+- (void)textureBarrier {
+    if (_snap || _fbLoop) {
+        _snapNeedBarrier = YES;
+        return;
+    }
+    if (_begun) {
+        [self nvmtlHzRestart:YES];
+        return;
+    }
+    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API);
+    nvmtl_vk_cmd_barrier_gpu(&_cb->_c, 0);
+}
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {}
 - (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)st {
-    // in a pass begun without a barrier the wait must order what came before the pass: restart it behind a real full barrier
-    if (nvmtl_hz_mode() == 1 && _cb->_c.hz_dyn) { [self nvmtlHzRestart:NO fullBarrier:YES]; return; }
+    if (_begun) {
+        if (nvmtl_hz_mode() == 1 && _cb->_c.hz_dyn) [self nvmtlHzRestart:YES];
+        return;
+    }
     if (nvmtl_hz_mode() == 2) nvmtl_hz_force_full(&_cb->_c, 1);
-    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
+    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier_gpu(&_cb->_c, 0);
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
-    if (nvmtl_hz_mode() == 1 && _cb->_c.hz_dyn) { [self nvmtlHzRestart:NO fullBarrier:YES]; return; }
-    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
+    if (_begun) {
+        if ((_snap || _fbLoop) && (scope & (MTLBarrierScopeRenderTargets | MTLBarrierScopeTextures))) {
+            [self nvmtlBarrierRefreshSnap];
+            return;
+        }
+        if ((scope & MTLBarrierScopeRenderTargets) || _selfTex) {
+            [self nvmtlHzRestart:YES];
+            return;
+        }
+        if (nvmtl_hz_mode() == 1 && _cb->_c.hz_dyn) [self nvmtlHzRestart:YES];
+        return;
+    }
+    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier_gpu(&_cb->_c, 0);
 }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
-    if (nvmtl_hz_mode() == 1 && _cb->_c.hz_dyn) { [self nvmtlHzRestart:NO fullBarrier:YES]; return; }
-    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
+    if (_begun) {
+        NVMTLTexture *tRoot = nvmtl_tl_root_for_target(_cb, _target);
+        BOOL touchesTarget = NO;
+        for (NSUInteger k = 0; k < n && tRoot; k++) {
+            if ([(id)r[k] isKindOfClass:[NVMTLTexture class]] && nvmtl_tile_alias((NVMTLTexture *)r[k], tRoot)) {
+                touchesTarget = YES;
+                break;
+            }
+        }
+        if ((_snap || _fbLoop) && touchesTarget) { [self nvmtlBarrierRefreshSnap]; return; }
+        if (touchesTarget || _selfTex) { [self nvmtlHzRestart:YES]; return; }
+        if (nvmtl_hz_mode() == 1 && _cb->_c.hz_dyn) [self nvmtlHzRestart:YES];
+        return;
+    }
+    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier_gpu(&_cb->_c, 0);
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
@@ -7371,7 +8135,7 @@ static int nvmtl_zprobe_on(void);
         return;
     }
     if (!nb) {
-        if (i < NVMTL_NBUFAT) { _baObj[i] = nil; _baN[i] = 0; }   // the binding table must not keep the previous resource
+        if (i < NVMTL_NBUFAT) { _baObj[i] = nil; _baN[i] = 0; _cHostMask &= ~(1u << i); }   // the binding table must not keep the previous resource
         size_t zoff = 0;
         NVMTLBuffer *zb = nvmtl_bytes_ring(_cb, 16, &zoff);
         const BOOL zring = zb != nil;
@@ -7391,7 +8155,11 @@ static int nvmtl_zprobe_on(void);
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     // the same buffer at the same index of this encoder is already held by the command buffer's set
     if (i >= NVMTL_NBUFAT || _baObj[i] != (id)nb) [_cb->_resources addObject:nb];
-    if (i < NVMTL_NBUFAT) { _baObj[i] = nb; _baOff[i] = off; _baN[i] = 2; }
+    if (i < NVMTL_NBUFAT) {
+        _baObj[i] = nb; _baOff[i] = off; _baN[i] = 2;
+        if (nb->_hostPtr && !nb->_hostImmutable && !nb->_hostReadOnly && !nb->_shadow.map) _cHostMask |= (1u << i);
+        else _cHostMask &= ~(1u << i);
+    }
     if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("compute setBuffer: bind FAILED");
     if (nvmtl_zprobe_on()) {
         static const char *ZH = "0123456789abcdef";
@@ -7438,7 +8206,7 @@ static int nvmtl_zprobe_on(void);
         _cb->_g79BRing[i] = ring && nb->_b.map ? nb : nil; _cb->_g79BOff[i] = roff; _cb->_g79BLen[i] = (uint32_t)len;
         memcpy(_cb->_g79B[i], bytes, len);
     }
-    if (i < NVMTL_NBUFAT) { _baObj[i] = nb; _baOff[i] = _baBase[i] = roff; _baLen[i] = len; _baN[i] = 4; }   // buffer, offset, inline length, base
+    if (i < NVMTL_NBUFAT) { _baObj[i] = nb; _baOff[i] = _baBase[i] = roff; _baLen[i] = len; _baN[i] = 4; _cHostMask &= ~(1u << i); }   // buffer, offset, inline length, base
     if (nvmtl_hz_bind_buffer(&_cb->_c, 1, NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, roff)) nvlog("compute setBytes: bind FAILED");
     if (nvmtl_zprobe_on()) {
         const uint32_t *zw = (const uint32_t *)bytes; char zb[220]; int zo = 0;
@@ -7508,6 +8276,10 @@ static void nvmtl_zprobe_drain(void) {
     if (nt->_parent && nt->_baseLevel) nt->_parent->_mipsWritten = YES;
     nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
     nvmtl_retain_resource(_cb, nt);
+    if (nt->_stex || (nt->_usage & MTLTextureUsageShaderWrite)) {
+        nvmtl_note_host_buf_write(_cb, nt);
+        [nt nvi]->ipark_dirty = 0;
+    }
     nvmtl_surface_in_for_cb(_cb, nt); if (nt->_stex) nvmtl_surf_dirty(_cb, nt);
     if (nt->_tbView) nvmtl_hz_bind_texel(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
@@ -7578,14 +8350,25 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     while (out[0] * out[1] * out[2] > 128 && out[2] % 2 == 0) out[2] /= 2;
     while (out[0] * out[1] * out[2] > 128 && out[0] > 32 && out[0] % 2 == 0) out[0] /= 2;
 }
+- (void)nvmtlNoteComputeHostWrites:(NVMTLComputePipelineState *)ps {
+    if (__builtin_expect(_cHostMask == 0, 1)) return;
+    uint32_t m = _cHostMask & nvmtl_cps_buf_writes(ps ?: _ps);
+    while (m) {
+        uint32_t k = (uint32_t)__builtin_ctz(m);
+        m &= m - 1u;
+        nvmtl_note_host_buf_write(_cb, _baObj[k]);
+    }
+}
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
     if (_ps && _ps->_sassKernel) {
+        [self nvmtlNoteComputeHostWrites:_ps];
         int ran = nvmtl_sass_dispatch(self, grid, tg, 0, !_ps->_sassOnly);
         if (ran) { if (ran > 0 && _cb->_stTwins.count) nvmtl_storage_twins_out(_cb); return; }
     }
-    if (!_nvcIn && nvmtl_nvconv_try(self, grid, tg)) return;
+    if (!_nvcIn && nvmtl_nvconv_try(self, grid, tg)) { [self nvmtlNoteComputeHostWrites:_ps]; return; }
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
     if (!selected) { nvlog("dispatch with no valid compute sampler pipeline"); return; }
+    [self nvmtlNoteComputeHostWrites:selected];
     uint32_t l[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
     uint32_t t[3] = { (uint32_t)(grid.width * tg.width), (uint32_t)(grid.height * tg.height), (uint32_t)(grid.depth * tg.depth) };
     if (nvmtl_vk_tg_reject(l, t, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, selected->_p.lin)) return;
@@ -7605,11 +8388,13 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
     if (_ps && _ps->_sassKernel) {
+        [self nvmtlNoteComputeHostWrites:_ps];
         int ran = nvmtl_sass_dispatch(self, threads, tg, 1, !_ps->_sassOnly);
         if (ran) { if (ran > 0 && _cb->_stTwins.count) nvmtl_storage_twins_out(_cb); return; }
     }
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
     if (!selected) { nvlog("dispatch with no valid compute sampler pipeline"); return; }
+    [self nvmtlNoteComputeHostWrites:selected];
     uint32_t l[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
     uint32_t t[3] = { (uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth };
     if (nvmtl_vk_tg_reject(l, t, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, selected->_p.lin)) return;
@@ -7786,6 +8571,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     }
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
     if (!selected) { nvlog("indirect dispatch with no valid compute sampler pipeline"); return; }
+    [self nvmtlNoteComputeHostWrites:selected];
     uint32_t l[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
     if (nvmtl_vk_tg_reject(l, NULL, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, selected->_p.lin)) return;
     [self nvmtlE78Barrier:YES];
@@ -7819,6 +8605,10 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {
     nvmtl_retain_resource(_cb, r);
     nvmtl_hz_use(_cb, r, u);
+    if (u & MTLResourceUsageWrite) {
+        nvmtl_note_host_buf_write(_cb, r);
+        if ([(id)r isKindOfClass:[NVMTLTexture class]]) [(NVMTLTexture *)r nvi]->ipark_dirty = 0;
+    }
     if ([(id)r isKindOfClass:[NVMTLTexture class]]) {
         NVMTLTexture *t = (NVMTLTexture *)r;
         if (!t->_tbView) {
@@ -7852,6 +8642,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     // this point, as in Apple's encoders. WAS: kept until dealloc, which MPS defers to the completion handler; by then
     // Espresso had recycled the objects they named and .cxx_destruct released freed memory (mediaanalysisd, issue #107).
     for (unsigned k = 0; k < NVMTL_NBUFAT; k++) { _baObj[k] = nil; _baN[k] = 0; }
+    _cHostMask = 0;
     _samplers = nil; _tgLen = nil; _e78Key = nil;
 }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
@@ -7904,6 +8695,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:s];
     [_cb->_resources addObject:d];
+    nvmtl_note_host_buf_write(_cb, d);
     if (nvmtl_vk_cmd_copy_buffer(&_cb->_c, &s->_b, so, &d->_b, dof, size)) nvlog("blit copyFromBuffer: FAILED");
 }
 - (void)fillBuffer:(id<MTLBuffer>)buf range:(NSRange)range value:(uint8_t)value {
@@ -7912,6 +8704,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
     if (!b) { nvlog("blit fillBuffer: nil buffer"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:b];
+    nvmtl_note_host_buf_write(_cb, b);
     if (nvmtl_vk_cmd_fill_buffer(&_cb->_c, &b->_b, range.location, range.length, value))
         nvlog("blit fillBuffer: FAILED");
 }
@@ -7929,6 +8722,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:s];
     [_cb->_resources addObject:d];
+    nvmtl_note_host_buf_write(_cb, d);
     // one side holds BGR10A2 as R10G10B10A2: stage through Metal's byte layout so the copy moves what Metal would move
     if (nvmtl_rb_root(s) != nvmtl_rb_root(d) && [s nvi]->mtl_type != 7 && [d nvi]->mtl_type != 7 && (size.depth ? size.depth : 1) == 1) {
         NVMTLTexture *tmp = nvmtl_rb_temp(_cb, s.device, size.width, size.height);
@@ -7968,6 +8762,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
     if (!b || !r.length) { nvlog("resolveCounters: no destination buffer or empty range"); nvmtl_counter_recording_failed(_cb); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:b];
+    nvmtl_note_host_buf_write(_cb, b);
     NVMTLCounterSampleBuffer *s = [sb isKindOfClass:[NVMTLCounterSampleBuffer class]] ? sb : nil;
     if (!s || r.location > s->_count || r.length > s->_count - r.location) {
         nvlog("resolveCounters: %s, range %lu+%lu of %lu samples - not resolved", s ? "range outside the buffer" : "not a sample buffer this device made",
@@ -7985,6 +8780,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
     if (!t) { nvlog("generateMipmapsForTexture: nil"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:t];
+    nvmtl_note_host_buf_write(_cb, t);
     { int was = nvtrace_scope([t nvi]->w, [t nvi]->h); nvtrace("MIPS tex %ux%u surf %u", [t nvi]->w, [t nvi]->h, nvmtl_surf_id(t)); g_trace_mute = was; }
     (t->_parent ?: t)->_mipsWritten = YES;
     nvmtl_surface_in_for_cb(_cb, t); nvmtl_surf_dirty(_cb, t);
@@ -8063,6 +8859,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:b];
     [_cb->_resources addObject:t];
+    nvmtl_note_host_buf_write(_cb, t);
     if (nvmtl_rb_root(t) && [t nvi]->mtl_type != 7 && size.depth == 1) {   // buffer bytes are Metal's BGR10A2 layout
         NVMTLTexture *tmp = nvmtl_rb_temp(_cb, t.device, size.width, size.height);
         if (tmp) {
@@ -8125,6 +8922,7 @@ destinationBytesPerImage:(NSUInteger)img {
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:t];
     [_cb->_resources addObject:b];
+    nvmtl_note_host_buf_write(_cb, b);
     if (nvmtl_rb_root(t) && [t nvi]->mtl_type != 7 && size.depth == 1) {   // hand the buffer Metal's BGR10A2 layout
         NVMTLTexture *tmp = nvmtl_rb_temp(_cb, t.device, size.width, size.height);
         if (tmp) {
@@ -8240,8 +9038,291 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (NSMutableDictionary *)userDictionary {
     @synchronized ([NVMTLCommandBuffer class]) { if (!_userDictionary) _userDictionary = [NSMutableDictionary new]; return _userDictionary; }
 }
+/* Persistent per-CB coherent Tile4 (PAT 0) shadow RT pool (up to 4 simultaneous active shadows per CB)
+ * for large linear host-alias IOSurface targets on Intel.
+ * Supports MTLLoadActionLoad / Clear / DontCare across multiple passes & targets in one CB (zero copies
+ * between passes & cross-target mid-CB reads, one copy-out at CB/blit/compute/seal boundary).
+ * Hot-toggleable in WindowServer via /private/var/run/nvmtl-no-tileload and /private/var/run/nvmtl-no-tlclear. */
+#define NVMTL_TILELOAD_SLOTS 12
+typedef struct {
+    __strong NVMTLTexture *tex;
+    uint32_t w, h, fmt;
+    uint64_t last_use;
+    BOOL in_use;
+} nvmtl_tl_slot_t;
+static os_unfair_lock g_tl_lock = OS_UNFAIR_LOCK_INIT;
+static nvmtl_tl_slot_t g_tl_pool[NVMTL_TILELOAD_SLOTS];
+static uint64_t g_tl_pool_clock;
+static _Atomic unsigned g_tl_hits, g_tl_reuses, g_tl_flushes, g_tl_copyins, g_tl_clear_hits;
+
+static void nvmtl_tileload_drain_idle(void) {
+    NSMutableArray *drop = nil;
+    os_unfair_lock_lock(&g_tl_lock);
+    for (int i = 0; i < NVMTL_TILELOAD_SLOTS; i++) {
+        if (g_tl_pool[i].tex && !g_tl_pool[i].in_use) {
+            if (!drop) drop = [NSMutableArray new];
+            [drop addObject:g_tl_pool[i].tex];
+            g_tl_pool[i].tex = nil; g_tl_pool[i].w = g_tl_pool[i].h = g_tl_pool[i].fmt = 0; g_tl_pool[i].last_use = 0;
+        }
+    }
+    os_unfair_lock_unlock(&g_tl_lock);
+    (void)drop;
+}
+// The display pipe and compositor share a queue and the same display IOSurface IDs.
+// Track up to 8 large candidate targets per CB and keep composite history separate from
+// single-pass RunGPUDisplayPipe / present CBs so light 1-pass flips never clobber composite admission.
+typedef struct {
+    uint32_t sid;
+    uint16_t comp_writes, comp_draws;
+    uint8_t comp_heavy, n1_heavy, multi_surf;
+    uint64_t comp_stamp, light_stamp;
+} nvmtl_tl_history;
+static nvmtl_tl_history g_tl_history[128];
+static BOOL nvmtl_tileload_candidate(NVMTLCommandBuffer *cb, NVMTLTexture *root, uint8_t *slot1_out) {
+    if (slot1_out) *slot1_out = 0;
+    if (!root->_surf || root->_plane) return NO;
+    const uint32_t sid = IOSurfaceGetID(root->_surf);
+    if (!sid) return NO;
+    int slot = -1;
+    for (uint8_t k = 0; k < cb->_tlSidCount && k < 8; k++) {
+        if (cb->_tlSids[k] == sid) { slot = k; break; }
+    }
+    if (slot < 0) {
+        if (cb->_tlSidCount >= 8) return NO;
+        slot = cb->_tlSidCount++;
+        cb->_tlSids[slot] = sid;
+        cb->_tlSidWrites[slot] = 0;
+        cb->_tlSidDraws[slot] = 0;
+        cb->_tlSidFirstEnc[slot] = cb->_nEnc <= 1 ? 1 : 0;
+        cb->_tlSidHeavy[slot] = 0;
+        cb->_tlSidStarted[slot] = 0;
+    }
+    if (cb->_tlSidWrites[slot] < 0xFFFFu) cb->_tlSidWrites[slot]++;
+    if (slot1_out) *slot1_out = (uint8_t)(slot + 1);
+    if (cb->_tlSidStarted[slot]) return NO;
+    os_unfair_lock_lock(&g_tl_lock);
+    const nvmtl_tl_history h = g_tl_history[sid % 128];
+    os_unfair_lock_unlock(&g_tl_lock);
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const BOOL histFresh = (h.sid == sid && now >= h.comp_stamp && now - h.comp_stamp < 500000000ull);
+    const BOOL histHeavy = histFresh && (h.comp_writes >= 5);
+    const BOOL recentLight = (h.sid == sid && h.light_stamp && now >= h.light_stamp && now - h.light_stamp < 1000000000ull);
+    const BOOL isComp = (cb->_nEnc >= 2) || (cb->_label && [cb->_label containsString:@"coreanimation"]);
+    const BOOL curHeavy = (cb->_tlSidWrites[slot] >= 5 && cb->_tlSidDraws[slot] >= 2);
+    if (isComp) return histHeavy || curHeavy;
+    return (histHeavy && h.n1_heavy && !h.multi_surf && !recentLight) || curHeavy;
+}
+static void nvmtl_tileload_note(NVMTLCommandBuffer *cb) {
+    if (!cb->_tlSidCount) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&g_tl_lock);
+    for (uint8_t k = 0; k < cb->_tlSidCount && k < 8; k++) {
+        const uint32_t sid = cb->_tlSids[k];
+        if (!sid) continue;
+        const uint16_t w = cb->_tlSidWrites[k], dr = cb->_tlSidDraws[k];
+        const uint8_t hv = cb->_tlSidHeavy[k];
+        const BOOL isLightSingle = (cb->_nEnc == 1 && w == 1 && dr <= 2 && !hv &&
+                                    !(cb->_label && [cb->_label containsString:@"coreanimation"]));
+        nvmtl_tl_history *e = &g_tl_history[sid % 128];
+        if (e->sid != sid) {
+            memset(e, 0, sizeof *e);
+            e->sid = sid;
+        }
+        if (isLightSingle) {
+            e->light_stamp = now;
+        } else {
+            e->comp_writes = w;
+            e->comp_draws = dr;
+            e->comp_heavy = hv;
+            e->n1_heavy = (cb->_tlSidFirstEnc[k] && w >= 5) ? 1 : 0;
+            e->multi_surf = (cb->_tlSidCount >= 2 && cb->_tlSidFirstEnc[k]) ? 1 : 0;
+            e->comp_stamp = now;
+        }
+    }
+    os_unfair_lock_unlock(&g_tl_lock);
+}
+static BOOL nvmtl_tileload_on(void) {
+    static BOOL isWS, probeOn;
+    static _Atomic uint64_t nextPoll;
+    static _Atomic int wsOn;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *pn = getprogname();
+        isWS = (pn && !strcmp(pn, "WindowServer") && nvmtl_vk_vendor() == 0x8086);
+        const char *flag = getenv("XEGFX_MTL_TILELOAD_TEST");
+        if (!flag) flag = getenv("NVMTL_TILELOAD_TEST");
+        probeOn = (!isWS && nvmtl_vk_vendor() == 0x8086 && flag && !strcmp(flag, "1"));
+    });
+    if (probeOn) return YES;
+    if (!isWS) return NO;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    uint64_t due = atomic_load_explicit(&nextPoll, memory_order_relaxed);
+    if (now >= due && atomic_compare_exchange_strong(&nextPoll, &due, now + 250000000ull)) {
+        const int on = nvmtl_ws_opt_on("tileload");
+        const int prev = atomic_exchange_explicit(&wsOn, on, memory_order_relaxed);
+        if (on != prev) {
+            nvlog("opt: tileload %s (hits=%u clear=%u reuses=%u copyins=%u flushes=%u)", on ? "ON" : "OFF",
+                  atomic_load_explicit(&g_tl_hits, memory_order_relaxed),
+                  atomic_load_explicit(&g_tl_clear_hits, memory_order_relaxed),
+                  atomic_load_explicit(&g_tl_reuses, memory_order_relaxed),
+                  atomic_load_explicit(&g_tl_copyins, memory_order_relaxed),
+                  atomic_load_explicit(&g_tl_flushes, memory_order_relaxed));
+            if (!on) nvmtl_tileload_drain_idle();
+        }
+    }
+    return atomic_load_explicit(&wsOn, memory_order_relaxed) != 0;
+}
+static BOOL nvmtl_tlclear_on(void) {
+    static BOOL isWS, probeOn;
+    static _Atomic uint64_t nextPoll;
+    static _Atomic int wsOn;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *pn = getprogname();
+        isWS = (pn && !strcmp(pn, "WindowServer") && nvmtl_vk_vendor() == 0x8086);
+        const char *flag = getenv("XEGFX_MTL_TLCLEAR_TEST");
+        if (!flag) flag = getenv("NVMTL_TLCLEAR_TEST");
+        probeOn = (!isWS && nvmtl_vk_vendor() == 0x8086 && flag && !strcmp(flag, "1"));
+    });
+    if (probeOn) return YES;
+    if (!isWS) return NO;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    uint64_t due = atomic_load_explicit(&nextPoll, memory_order_relaxed);
+    if (now >= due && atomic_compare_exchange_strong(&nextPoll, &due, now + 250000000ull)) {
+        const int on = nvmtl_ws_opt_on("tlclear");
+        const int prev = atomic_exchange_explicit(&wsOn, on, memory_order_relaxed);
+        if (on != prev) nvlog("opt: tlclear %s (clear_hits=%u)", on ? "ON" : "OFF",
+                              atomic_load_explicit(&g_tl_clear_hits, memory_order_relaxed));
+    }
+    return atomic_load_explicit(&wsOn, memory_order_relaxed) != 0;
+}
+static NVMTLTexture *nvmtl_tileload_acquire(NVMTLCommandBuffer *cb, id<MTLDevice> dev, NSUInteger w, NSUInteger h, MTLPixelFormat fmt) {
+    if (!cb || !dev) return nil;
+    // Reuse a shadow already held by this serial CB if it was flushed earlier and is NOT active in another slot.
+    for (NVMTLTexture *held in cb->_tlHeld) {
+        if (held.width == w && held.height == h && held.pixelFormat == fmt &&
+            nvmtl_tl_find_shadow(cb, held) < 0)
+            return held;
+    }
+    NVMTLTexture *picked = nil;
+    NVMTLTexture *evicted = nil;
+    int emptySlot = -1, idleSlot = -1;
+    uint64_t idleOldest = UINT64_MAX;
+    os_unfair_lock_lock(&g_tl_lock);
+    for (int i = 0; i < NVMTL_TILELOAD_SLOTS; i++) {
+        if (g_tl_pool[i].tex && !g_tl_pool[i].in_use &&
+            g_tl_pool[i].w == (uint32_t)w && g_tl_pool[i].h == (uint32_t)h && g_tl_pool[i].fmt == (uint32_t)fmt) {
+            g_tl_pool[i].in_use = YES;
+            g_tl_pool[i].last_use = ++g_tl_pool_clock;
+            picked = g_tl_pool[i].tex;
+            break;
+        }
+        if (!g_tl_pool[i].tex && !g_tl_pool[i].in_use && emptySlot < 0) emptySlot = i;
+        if (g_tl_pool[i].tex && !g_tl_pool[i].in_use && g_tl_pool[i].last_use < idleOldest) {
+            idleOldest = g_tl_pool[i].last_use;
+            idleSlot = i;
+        }
+    }
+    int slot = -1;
+    if (!picked) {
+        slot = emptySlot >= 0 ? emptySlot : idleSlot;
+        if (slot >= 0) g_tl_pool[slot].in_use = YES;
+    }
+    os_unfair_lock_unlock(&g_tl_lock);
+    if (!picked && slot >= 0) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        NVMTLTexture *fresh = (NVMTLTexture *)[dev newTextureWithDescriptor:td];
+        os_unfair_lock_lock(&g_tl_lock);
+        if (fresh) {
+            evicted = g_tl_pool[slot].tex;
+            g_tl_pool[slot].tex = fresh;
+            g_tl_pool[slot].w = (uint32_t)w;
+            g_tl_pool[slot].h = (uint32_t)h;
+            g_tl_pool[slot].fmt = (uint32_t)fmt;
+            g_tl_pool[slot].last_use = ++g_tl_pool_clock;
+            g_tl_pool[slot].in_use = YES;
+            picked = fresh;
+        } else {
+            g_tl_pool[slot].in_use = NO;
+        }
+        os_unfair_lock_unlock(&g_tl_lock);
+        (void)evicted;
+    }
+    if (picked) {
+        if (!cb->_tlHeld) cb->_tlHeld = [NSMutableArray new];
+        if (![cb->_tlHeld containsObject:picked]) [cb->_tlHeld addObject:picked];
+    }
+    return picked;
+}
+void nvmtl_tileload_flush_slot(NVMTLCommandBuffer *cb, int slot) {
+    if (!cb || slot < 0 || slot >= NVMTL_TL_ACTIVE || !cb->_tlShadow[slot] || cb->_c.in_rp) return;
+    NVMTLTexture *sh = cb->_tlShadow[slot];
+    NVMTLTexture *src = cb->_tlSrc[slot];
+    NVMTLTexture *root = cb->_tlRoot[slot];
+    void *shView = nvmtl_tex_sampleview(sh);
+    void *srcView = src ? nvmtl_tex_sampleview(src) : NULL;
+    if (cb->_cbError) {
+        if (cb->_c.cb && shView) nvmtl_vk_cmd_replace_texture_view(&cb->_c, shView, srcView);
+        cb->_tlRoot[slot] = nil; cb->_tlSrc[slot] = nil; cb->_tlShadow[slot] = nil;
+        if (cb->_tlActiveN) cb->_tlActiveN--;
+        return;
+    }
+    BOOL copied = NO;
+    if (cb->_c.cb && src) {
+        nvk_image *src_im = nvmtl_tex_nvi(sh);
+        nvk_image *dst_im = nvmtl_tex_nvi(src);
+        if (src_im && src_im->img && dst_im && dst_im->img &&
+            !nvmtl_vk_cmd_copy_image_rect(&cb->_c, src_im, dst_im, 0, 0, dst_im->w, dst_im->h, 0)) {
+            copied = YES;
+            atomic_fetch_add_explicit(&g_tl_flushes, 1, memory_order_relaxed);
+        }
+        if (root) nvmtl_surf_dirty(cb, root);
+    }
+    if (cb->_c.cb && shView) nvmtl_vk_cmd_replace_texture_view(&cb->_c, shView, srcView);
+    if (!copied && !cb->_cbError)
+        cb->_cbError = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+            userInfo:@{NSLocalizedDescriptionKey: @"Tileload copy-out failed"}];
+    cb->_tlRoot[slot] = nil;
+    cb->_tlSrc[slot] = nil;
+    cb->_tlShadow[slot] = nil;
+    if (cb->_tlActiveN) cb->_tlActiveN--;
+}
+void nvmtl_tileload_flush(NVMTLCommandBuffer *cb) {
+    if (!cb || !cb->_tlActiveN || cb->_c.in_rp) return;
+    for (int i = 0; i < NVMTL_TL_ACTIVE; i++) {
+        if (cb->_tlShadow[i]) nvmtl_tileload_flush_slot(cb, i);
+    }
+}
+void nvmtl_tileload_release_cb(NVMTLCommandBuffer *cb) {
+    if (!cb || (!cb->_tlHeld.count && !cb->_tlActiveN)) return;
+    os_unfair_lock_lock(&g_tl_lock);
+    for (NVMTLTexture *held in cb->_tlHeld) {
+        for (int i = 0; i < NVMTL_TILELOAD_SLOTS; i++) {
+            if (g_tl_pool[i].tex == held) {
+                if (cb->_cbError) g_tl_pool[i].tex = nil;
+                g_tl_pool[i].in_use = NO;
+                break;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_tl_lock);
+    [cb->_tlHeld removeAllObjects];
+    for (int i = 0; i < NVMTL_TL_ACTIVE; i++) {
+        cb->_tlRoot[i] = nil;
+        cb->_tlSrc[i] = nil;
+        cb->_tlShadow[i] = nil;
+        cb->_tlUseSeq[i] = 0;
+    }
+    cb->_tlActiveN = 0;
+    nvmtl_cb_snap_invalidate(cb, YES);
+}
+
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     nvmtl_g79_flush(self);
+    nvmtl_tileload_flush(self);
+    nvmtl_cb_snap_invalidate(self, NO);
     NVMTLParallelRenderCommandEncoder *p = [NVMTLParallelRenderCommandEncoder new];
     _nEnc++;
     p->_cb = self; p->_desc = [d copy]; p->_subs = [NSMutableArray new]; p->_lock = [NSLock new];
@@ -8259,9 +9340,202 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     nvmtl_g79_flush(self);
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
     if (++_nEnc == 60u) nvmtl_vk_boost_note_work(_nEnc);
+    _xeKinds |= 4u;
     e->_cb = self;
     MTLRenderPassColorAttachmentDescriptor *ca0 = d.colorAttachments[0];
     __unsafe_unretained NVMTLTexture *t0 = (NVMTLTexture *)ca0.texture;
+    // Generalized Tile4 shadow-RT staging for large linear host-alias IOSurface targets on Intel.
+    // Hot-toggleable in WindowServer via nvmtl_ws_opt_on("tilepass") (disable with /private/var/run/nvmtl-no-tilepass
+    // or /private/var/run/nvmtl-ws-safe). Two-hit admission avoids allocating throwaway targets on 1-off resize frames.
+    static BOOL tileOpt, tileProbe, tileIsWS;
+    static _Atomic unsigned tileHits;
+    static _Atomic uint64_t tileNextPoll;
+    static _Atomic int tileWsOn;
+    static dispatch_once_t tileOnce;
+    dispatch_once(&tileOnce, ^{
+        const char *flag = getenv("XEGFX_MTL_TILEPASS_TEST");
+        if (!flag) flag = getenv("NVMTL_TILEPASS_TEST");
+        const char *pn = getprogname();
+        BOOL sample = pn && !strcmp(pn, "surface_sample");
+        tileProbe = sample && flag && !strcmp(flag, "1");
+        tileIsWS = (pn && !strcmp(pn, "WindowServer") && nvmtl_vk_vendor() == 0x8086);
+        tileOpt = tileProbe || tileIsWS;
+    });
+    BOOL tileActive = tileProbe;
+    if (tileIsWS) {
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        uint64_t due = atomic_load_explicit(&tileNextPoll, memory_order_relaxed);
+        if (now >= due && atomic_compare_exchange_strong(&tileNextPoll, &due, now + 250000000ull)) {
+            /* Clear-only multi-size tilepass defaults OFF in WindowServer (causes ipark shmem churn);
+             * opt in explicitly via /private/var/run/nvmtl-enable-tilepass. */
+            const int on = (access("/private/var/run/nvmtl-enable-tilepass", F_OK) == 0) && nvmtl_ws_opt_on("tilepass");
+            const int prev = atomic_exchange_explicit(&tileWsOn, on, memory_order_relaxed);
+            if (on != prev) nvlog("opt: tilepass %s", on ? "ON" : "OFF");
+        }
+        tileActive = atomic_load_explicit(&tileWsOn, memory_order_relaxed) != 0;
+    }
+    __unsafe_unretained NVMTLTexture *t0Root = (t0 && t0->_parent) ? t0->_parent : t0;
+    const BOOL t0FullView = t0 && (!t0->_parent ||
+        (t0->_baseLevel == 0 && t0->_baseSlice == 0 && t0.width == t0Root.width && t0.height == t0Root.height &&
+         !t0->_hasSwz &&
+         (t0.pixelFormat == t0Root.pixelFormat ||
+          (t0.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB && t0Root.pixelFormat == MTLPixelFormatBGRA8Unorm) ||
+          (t0.pixelFormat == MTLPixelFormatBGRA8Unorm && t0Root.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB))));
+    BOOL tileLoadUsed = NO;
+    // Check if an already-active per-CB shadow conflicts with any attachment of this render pass.
+    const BOOL tlFmtOk = t0 && (t0.pixelFormat == MTLPixelFormatBGRA8Unorm ||
+        t0.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB || t0.pixelFormat == MTLPixelFormatRGBA16Float);
+    BOOL tlSingle = YES;
+    for (NSUInteger i = 1; i < 8; i++) if (d.colorAttachments[i].texture) { tlSingle = NO; break; }
+    const BOOL tlEligible = tlSingle && t0 && t0Root && t0Root->_hostImg && t0FullView && tlFmtOk &&
+        !t0->_hasSwz && !t0->_tbView && !(t0->_usage & MTLTextureUsageShaderWrite) && !ca0.resolveTexture && !ca0.level && !ca0.slice && !ca0.depthPlane &&
+        ca0.storeAction == MTLStoreActionStore &&
+        t0.width >= 2048 && t0.height >= 1200 && t0.width <= 4096 && t0.height <= 4096 &&
+        t0.textureType == MTLTextureType2D && t0.sampleCount == 1 && t0.mipmapLevelCount == 1 &&
+        !d.depthAttachment.texture && !d.stencilAttachment.texture && !d.visibilityResultBuffer &&
+        (!d.renderTargetWidth || d.renderTargetWidth == t0.width) &&
+        (!d.renderTargetHeight || d.renderTargetHeight == t0.height) && d.renderTargetArrayLength <= 1 &&
+        !(_queue && _queue->_label && ([_queue->_label containsString:@"DisplayPipe"] || [_queue->_label containsString:@"CoreDisplay"]));
+    uint8_t tlSlot1 = 0;
+    const BOOL tlStart = tlEligible && nvmtl_tileload_on() && nvmtl_tileload_candidate(self, t0Root, &tlSlot1);
+    e->_tlSlot1 = tlSlot1;
+    if (_tlActiveN) {
+        int match = tlEligible ? nvmtl_tl_find_root(self, t0Root) : -1;
+        if (match >= 0 && t0.pixelFormat == _tlShadow[match].pixelFormat) {
+            // Same target already shadowed in this CB: zero copy-in, zero copy-out!
+            d = [d copy];
+            ca0 = d.colorAttachments[0];
+            if (ca0.loadAction == MTLLoadActionDontCare) ca0.loadAction = MTLLoadActionLoad;
+            ca0.texture = _tlShadow[match];
+            t0 = _tlShadow[match];
+            _tlUseSeq[match] = ++_tlUseClock;
+            tileLoadUsed = YES;
+            atomic_fetch_add_explicit(&g_tl_reuses, 1, memory_order_relaxed);
+        } else {
+            for (int si = 0; si < NVMTL_TL_ACTIVE; si++) {
+                if (!_tlShadow[si]) continue;
+                BOOL touches = nvmtl_tile_alias(t0, _tlRoot[si]);
+                if (!touches) {
+                    for (NSUInteger i = 0; i < 8; i++) {
+                        NVMTLTexture *at = (NVMTLTexture *)d.colorAttachments[i].texture;
+                        NVMTLTexture *rt = (NVMTLTexture *)d.colorAttachments[i].resolveTexture;
+                        if (nvmtl_tile_alias(at, _tlRoot[si]) || nvmtl_tile_alias(rt, _tlRoot[si])) { touches = YES; break; }
+                    }
+                }
+                if (touches) nvmtl_tileload_flush_slot(self, si);
+            }
+        }
+    }
+    const BOOL tlClearStart = !tileLoadUsed && !tlStart && tlEligible && ca0.loadAction == MTLLoadActionClear &&
+        ((_nEnc >= 2) || (_label && [_label containsString:@"coreanimation"])) &&
+        nvmtl_tileload_on() && nvmtl_tlclear_on() &&
+        (!tlSlot1 || !_tlSidStarted[tlSlot1 - 1]);
+    if (!tileLoadUsed && (tlStart || tlClearStart) && _c.cb && !_c.in_rp) {
+        int freeIdx = -1;
+        for (int si = 0; si < NVMTL_TL_ACTIVE; si++) {
+            if (!_tlShadow[si]) { freeIdx = si; break; }
+        }
+        if (freeIdx < 0) {
+            int victim = 0;
+            for (int si = 1; si < NVMTL_TL_ACTIVE; si++) {
+                if (_tlUseSeq[si] < _tlUseSeq[victim]) victim = si;
+            }
+            nvmtl_tileload_flush_slot(self, victim);
+            freeIdx = victim;
+        }
+        NVMTLTexture *sh = nvmtl_tileload_acquire(self, [t0 device], t0.width, t0.height, t0.pixelFormat);
+        if (sh) {
+            nvmtl_retain_resource(self, t0);
+            if (t0Root->_surf) {
+                if (ca0.loadAction == MTLLoadActionClear) nvmtl_surface_overwrite_recorded(self, t0Root);
+                else nvmtl_surface_in_for_cb(self, t0Root);
+                nvmtl_surf_dirty(self, t0Root);
+            }
+            if (ca0.loadAction != MTLLoadActionClear) {
+                nvk_image *src_im = nvmtl_tex_nvi(t0);
+                nvk_image *dst_im = nvmtl_tex_nvi(sh);
+                if (nvmtl_vk_cmd_copy_image_rect(&_c, src_im, dst_im, 0, 0, (uint32_t)t0.width, (uint32_t)t0.height, 1)) goto tileFallback;
+                atomic_fetch_add_explicit(&g_tl_copyins, 1, memory_order_relaxed);
+            }
+            if (tlSlot1 && tlSlot1 <= 8) _tlSidStarted[tlSlot1 - 1] = 1;
+            _tlRoot[freeIdx] = t0Root;
+            _tlSrc[freeIdx] = t0;
+            _tlShadow[freeIdx] = sh;
+            _tlUseSeq[freeIdx] = ++_tlUseClock;
+            _tlActiveN++;
+            d = [d copy];
+            ca0 = d.colorAttachments[0];
+            if (ca0.loadAction == MTLLoadActionDontCare) ca0.loadAction = MTLLoadActionLoad;
+            ca0.texture = sh;
+            t0 = sh;
+            tileLoadUsed = YES;
+            if (tlClearStart) atomic_fetch_add_explicit(&g_tl_clear_hits, 1, memory_order_relaxed);
+            unsigned hits = atomic_fetch_add_explicit(&g_tl_hits, 1, memory_order_relaxed) + 1;
+            if (!(hits & (hits - 1)) || hits <= 4)
+                nvlog("tileload: %u started (clear=%u reuses=%u copyins=%u flushes=%u active=%u last %ux%u fmt %lu ld %lu q='%s' cb='%s' nEnc=%u)",
+                      hits, atomic_load_explicit(&g_tl_clear_hits, memory_order_relaxed),
+                      atomic_load_explicit(&g_tl_reuses, memory_order_relaxed),
+                      atomic_load_explicit(&g_tl_copyins, memory_order_relaxed),
+                      atomic_load_explicit(&g_tl_flushes, memory_order_relaxed),
+                      (unsigned)_tlActiveN,
+                      (unsigned)t0.width, (unsigned)t0.height, (unsigned long)t0.pixelFormat,
+                      (unsigned long)ca0.loadAction, _queue && _queue->_label ? _queue->_label.UTF8String : "-",
+                      _label ? _label.UTF8String : "-", _nEnc);
+        }
+    }
+tileFallback:
+    if (!tileLoadUsed && tileOpt && tileActive && t0 && t0Root && t0Root->_hostImg && t0FullView &&
+        ca0.loadAction == MTLLoadActionClear && ca0.storeAction == MTLStoreActionStore &&
+        !ca0.resolveTexture && !ca0.level && !ca0.slice && !ca0.depthPlane &&
+        t0.width >= 512 && t0.height >= 512 && t0.width <= 4096 && t0.height <= 4096 &&
+        (uint64_t)t0.width * (uint64_t)t0.height >= (512ull * 512ull) &&
+        (t0.pixelFormat == MTLPixelFormatBGRA8Unorm || t0.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
+         t0.pixelFormat == MTLPixelFormatRGBA8Unorm || t0.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB ||
+         t0.pixelFormat == MTLPixelFormatBGR10A2Unorm || t0.pixelFormat == MTLPixelFormatRGBA16Float) &&
+        t0.textureType == MTLTextureType2D && t0.sampleCount == 1 && t0.mipmapLevelCount == 1 &&
+        !d.depthAttachment.texture && !d.stencilAttachment.texture && !d.visibilityResultBuffer &&
+        (!d.renderTargetWidth || d.renderTargetWidth == t0.width) &&
+        (!d.renderTargetHeight || d.renderTargetHeight == t0.height) && d.renderTargetArrayLength <= 1) {
+        BOOL single = YES;
+        for (NSUInteger i = 1; i < 8; i++) if (d.colorAttachments[i].texture) single = NO;
+        BOOL admit = tileProbe;
+        if (single && !admit) {
+            // Two-hit admission: only stage dimensions seen at least twice (skips 1-off Stage Manager resize frames).
+            typedef struct { uint32_t w, h, fmt; } tile_dim_t;
+            static os_unfair_lock td_lock = OS_UNFAIR_LOCK_INIT;
+            static tile_dim_t td_ring[16];
+            static unsigned td_next;
+            const uint32_t tw = (uint32_t)t0.width, th = (uint32_t)t0.height, tf = (uint32_t)t0.pixelFormat;
+            os_unfair_lock_lock(&td_lock);
+            for (unsigned i = 0; i < 16; i++) {
+                if (td_ring[i].w == tw && td_ring[i].h == th && td_ring[i].fmt == tf) { admit = YES; break; }
+            }
+            if (!admit) {
+                td_ring[td_next & 15u] = (tile_dim_t){ tw, th, tf };
+                td_next++;
+            }
+            os_unfair_lock_unlock(&td_lock);
+        }
+        if (single && admit) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t0.pixelFormat
+                width:t0.width height:t0.height mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            td.usage = MTLTextureUsageRenderTarget;
+            id<MTLTexture> temp = [[t0 device] newTextureWithDescriptor:td];
+            if (temp) {
+                e->_tileOutput = t0;
+                d = [d copy];
+                ca0 = d.colorAttachments[0];
+                ca0.texture = temp;
+                t0 = (NVMTLTexture *)temp;
+                unsigned hits = atomic_fetch_add_explicit(&tileHits, 1, memory_order_relaxed) + 1;
+                if (hits == 1 && !strcmp(getprogname(), "surface_sample"))
+                    fprintf(stderr, "tilepass: matched host target\n");
+                if (!(hits & (hits - 1)))
+                    nvlog("tilepass: %u staged (last %ux%u fmt %lu)", hits, (unsigned)t0.width, (unsigned)t0.height, (unsigned long)t0.pixelFormat);
+            }
+        }
+    }
     e->_target = t0;
     __unsafe_unretained NVMTLResSet *rs = (NVMTLResSet *)_resources;
     if (!rs) { NVMTLResSet *nrs = [NVMTLResSet new]; _resources = nrs; rs = nrs; }
@@ -8307,7 +9581,10 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     e->_visBuf = (NVMTLBuffer *)vrb;
     BOOL ca8 = t0 && t0->_fmt == MTLPixelFormatA8Unorm;   // alpha lives in the red lane
     e->_clear[0] = ca8 ? (float)cc.alpha : (float)cc.red; e->_clear[1] = (float)cc.green; e->_clear[2] = (float)cc.blue; e->_clear[3] = (float)cc.alpha;
-    if (![e nvmtlBuildPass:d]) e->_refused = YES;
+    if (![e nvmtlBuildPass:d]) {
+        e->_refused = YES;
+        if (tileLoadUsed && !_cbError) _cbError = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:nil];
+    }
     return e;
 }
 // Late frames reported to the integrated GPU's service (nvmtl_late_frames.h). Only when the GPU service says it wants them:
@@ -8504,6 +9781,20 @@ static BOOL nvmtl_opt_directsub_on(void) {
     }
     return atomic_load_explicit(&hot_on, memory_order_relaxed) != 0;
 }
+// <nosubwait> WindowServer's display pipe only needs the composite in flight: the kernel flip waits for its surfaces.
+// Default ON for Intel; /private/var/run/nvmtl-no-nosubwait turns it off for an A/B on a running WindowServer.
+static BOOL nvmtl_opt_nosubwait_on(void) {
+    static _Atomic uint64_t next_check;
+    static _Atomic int hot_on;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t due = atomic_load_explicit(&next_check, memory_order_relaxed);
+    if (now >= due && atomic_compare_exchange_strong(&next_check, &due, now + 250000000ull)) {
+        const int on = nvmtl_ws_opt_on("nosubwait");
+        const int prev = atomic_exchange_explicit(&hot_on, on, memory_order_relaxed);
+        if (on != prev) nvlog("opt: commitAndWaitUntilSubmitted submit-only (no waitUntilScheduled) %s", on ? "ON" : "OFF");
+    }
+    return atomic_load_explicit(&hot_on, memory_order_relaxed) != 0;
+}
 static BOOL nvmtl_opt_nofinish_on(void) {
     static int ws = -1;
     if (ws < 0) ws = (getprogname() && !strcmp(getprogname(), "WindowServer")) ? 1 : 0;
@@ -8523,12 +9814,12 @@ static __attribute__((noinline)) BOOL nvmtl_caller_is_ca_set_surface_finish(void
     void *bt[6];
     const int n = backtrace(bt, 6);
     if (n < 4) return NO;
-    static struct { void *p1, *p2, *p3; int8_t ok; } cache[16];
+    static struct { void *frames[5]; int count; int8_t ok; } cache[16];
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
-    void *p1 = bt[1], *p2 = bt[2], *p3 = bt[3];
+    const size_t bytes = (n - 1) * sizeof(void *);
     os_unfair_lock_lock(&lock);
     for (int i = 0; i < 16; i++) {
-        if (cache[i].p1 == p1 && cache[i].p2 == p2 && cache[i].p3 == p3) {
+        if (cache[i].count == n && !memcmp(cache[i].frames, bt + 1, bytes)) {
             int8_t ok = cache[i].ok;
             os_unfair_lock_unlock(&lock);
             return ok > 0;
@@ -8546,9 +9837,9 @@ static __attribute__((noinline)) BOOL nvmtl_caller_is_ca_set_surface_finish(void
         }
     }
     os_unfair_lock_lock(&lock);
-    static int slot;
+    static unsigned slot;
     const int s = slot++ & 15;
-    cache[s].p1 = p1; cache[s].p2 = p2; cache[s].p3 = p3; cache[s].ok = match ? 1 : -1;
+    memcpy(cache[s].frames, bt + 1, bytes); cache[s].count = n; cache[s].ok = match ? 1 : -1;
     os_unfair_lock_unlock(&lock);
     return match;
 }
@@ -8557,18 +9848,39 @@ static __attribute__((noinline)) BOOL nvmtl_caller_is_ca_set_surface_finish(void
     if (ws < 0) ws = (getprogname() && !strcmp(getprogname(), "WindowServer")) ? 1 : 0;
     [self commit];
     // nvmtl_ws_kernel_waits: the swap waits for this composite in NVAccel instead (nvmtl_ws_mark_pending at commit)
-    if (ws && !nvmtl_ws_kernel_waits()) [self waitUntilCompleted];
+    if (ws && (_wsMustWait || !nvmtl_ws_kernel_waits())) [self waitUntilCompleted];
     else {
-        if (nvmtl_opt_directsub_on() && !_wasScheduled && !_executionDone) nvmtl_gsub_ahead_try_direct();
-        [self waitUntilScheduled];
+        if (nvmtl_opt_nosubwait_on()) {
+            // The swap that follows blocks in the kernel (nvSurfWaitReady) until this composite's surfaces are marked
+            // ready, and nvmtl_ws_mark_pending ran during commit, so only the submit has to be in flight here.
+            // Holding WindowServer's main thread for it costs ~0.5 ms of every 6.06 ms frame.
+            if (!_wasScheduled && !_executionDone) nvmtl_gsub_ahead_try_direct();
+        } else {
+            if (nvmtl_opt_directsub_on() && !_wasScheduled && !_executionDone) nvmtl_gsub_ahead_try_direct();
+            [self waitUntilScheduled];
+        }
     }
     return self.status != MTLCommandBufferStatusError;
 }
+// I-119: on ANV an app's render pass or IOSurface write can still be running when WindowServer composites the surface,
+// because Intel uses zero-copy host-alias IOSurfaces (_hostImg). Non-WindowServer apps wait at commit for those CBs.
+static int nvmtl_xe_app_wait(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_XE_NO_APP_WAIT");
+        on = nvmtl_vk_vendor() == 0x8086 && !(getprogname() && !strcmp(getprogname(), "WindowServer")) && !(e && e[0] == '1');
+    }
+    return on;
+}
 - (void)commit {
+    nvmtl_tileload_note(self);
     nvmtl_trace_poll();
     if (_nEnc) nvmtl_vk_boost_note_work(_nEnc);
     if (nvmtl_cbt_on() && !_cbtCommit) _cbtCommit = nvmtl_cbt_now();
+    BOOL surf = _surfDirty.count > 0;
+    if (!surf) for (NVMTLSubmissionPart *p in _parts) if ([p isKindOfClass:[NVMTLSubmissionPart class]] && p->surfaces.count) { surf = YES; break; }
     [self nvmtlSubmitWithEvents];
+    if (nvmtl_xe_app_wait() && (surf || (_xeKinds & 4u))) [self waitUntilCompleted];
     // NVMTL_DEBUG_WAIT_EACH=1: every command buffer is waited for and its completion traced, so a GPU hang is pinned to
     // the command buffer (and the debug groups traced before it) that never finished. A diagnostic: it serialises the app.
     static int each = -1; if (each < 0) { const char *e = getenv("NVMTL_DEBUG_WAIT_EACH"); each = e && e[0] == '1'; }
@@ -8576,6 +9888,8 @@ static __attribute__((noinline)) BOOL nvmtl_caller_is_ca_set_surface_finish(void
         [self waitUntilCompleted]; nvtrace("CB done #%lu status %ld", k, (long)self.status); }
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+    nvmtl_tileload_flush(self);
+    nvmtl_cb_snap_invalidate(self, NO);
     NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)t {
@@ -8591,10 +9905,14 @@ static __attribute__((noinline)) BOOL nvmtl_caller_is_ca_set_surface_finish(void
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)d { return [self resourceStateCommandEncoder]; }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
     nvmtl_g79_flush(self);
+    nvmtl_tileload_flush(self);
+    nvmtl_cb_snap_invalidate(self, NO);
     NVMTLBlitCommandEncoder *e = [NVMTLBlitCommandEncoder new]; e->_cb = self; e->_owner = self; _nEnc++; return e;
 }
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
     nvmtl_g79_flush(self);
+    nvmtl_tileload_flush(self);
+    nvmtl_cb_snap_invalidate(self, NO);
     NVMTLAccelerationStructureCommandEncoder *e = [NVMTLAccelerationStructureCommandEncoder new]; e->_cb = self; e->_owner = self; _nEnc++; return e;
 }
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)d { return [self accelerationStructureCommandEncoder]; }
@@ -8622,6 +9940,7 @@ static __attribute__((noinline)) BOOL nvmtl_caller_is_ca_set_surface_finish(void
 }
 - (void)dealloc {
     nvmtl_res2_cb_done(self);
+    nvmtl_tileload_release_cb(self);
     if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
     [self nvmtlReleaseCapacity];
     @synchronized ([NVMTLCommandBuffer class]) {
@@ -8646,7 +9965,7 @@ static __attribute__((noinline)) BOOL nvmtl_caller_is_ca_set_surface_finish(void
     const uint64_t cbt0 = cbt ? nvmtl_cbt_now() : 0;
     const BOOL opt_nf = nvmtl_opt_nofinish_on();
     const BOOL is_ss = (opt_nf || cbt) ? nvmtl_caller_is_ca_set_surface_finish() : NO;
-    if (opt_nf && is_ss) {
+    if (opt_nf && is_ss && !_wsHostCopies && !_wsMustWait && nvmtl_ws_kernel_waits() && atomic_load(&gsub_inflight) < nvmtl_gsub_cap()) {
         static _Atomic unsigned long long n_skip;
         const unsigned long long k = atomic_fetch_add(&n_skip, 1) + 1;
         if (!(k & (k - 1))) nvlog("opt: nofinish bypassed %llu mid-frame set_surface->finish waitUntilCompleted calls", k);
@@ -9625,6 +10944,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
     // Atomic: nine encoding threads reach this, and a plain ++ is a read-modify-write that can miss
     // the % 64 entirely under contention, so the census fired at an unpredictable rate.
     { static unsigned long long nb; if (__atomic_add_fetch(&nb, 1, __ATOMIC_RELAXED) % 64 == 0) nvmtl_rt_census(); }
+    nvmtl_note_host_buf_write(_cb, dst); nvmtl_note_host_buf_write(_cb, sc);
     if (nvmtl_vk_cmd_build_accel(&_cb->_c, &dst->_as, geoms, n, inst_addr, icount, scratch_addr)) nvlog("build acceleration structure: FAILED");
     else nvlog("build acceleration structure %p: %s (%u %s)", (__bridge void *)dst, instance ? "instances" : "primitives", instance ? icount : n, instance ? "instances" : "geometries");
 }
@@ -9642,6 +10962,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
     if (!s || !d || !s->_as.as) { nvlog("copy acceleration structure: %s", s && d ? "source never built" : "nil"); return; }
     if (![d nvmtlEnsureCreated:s->_as.instance]) return;
     [self nvmtlTrack:s]; [self nvmtlTrack:d];
+    nvmtl_note_host_buf_write(_cb, d);
     if (nvmtl_vk_cmd_copy_accel(&_cb->_c, &s->_as, &d->_as)) nvlog("copy acceleration structure: FAILED");
     if (s->_uid.buf) {
         if (d->_uid.size < s->_uid.size) {
@@ -9671,12 +10992,13 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
         return;
     }
     [self nvmtlTrack:b];
+    nvmtl_note_host_buf_write(_cb, b);
     if (nvmtl_vk_cmd_write_word(&_cb->_c, &b->_b, off, (uint32_t)v) ||
         (n == 8 && nvmtl_vk_cmd_write_word(&_cb->_c, &b->_b, off + 4, (uint32_t)(v >> 32))))
         nvlog("writeCompactedAccelerationStructureSize: GPU write at %lu FAILED", (unsigned long)off);
 }
-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u { [self nvmtlTrack:r]; }
-- (void)useResources:(const id<MTLResource> __unsafe_unretained [])rs count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i = 0; i < n; i++) [self nvmtlTrack:rs[i]]; }
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u { [self nvmtlTrack:r]; if (u & MTLResourceUsageWrite) nvmtl_note_host_buf_write(_cb, r); }
+- (void)useResources:(const id<MTLResource> __unsafe_unretained [])rs count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i = 0; i < n; i++) { [self nvmtlTrack:rs[i]]; if (u & MTLResourceUsageWrite) nvmtl_note_host_buf_write(_cb, rs[i]); } }
 - (void)useHeap:(id<MTLHeap>)h { nvmtl_use_heap(_cb, h); }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])hs count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self useHeap:hs[i]]; }
 - (void)updateFence:(id<MTLFence>)f {}
@@ -9718,10 +11040,54 @@ static void nvmtl_swc_sync_out(NVMTLBuffer *b)
     }
     os_unfair_lock_unlock(&gSwcLock);
 }
+int nvmtl_host_range_prot_ok(const void *ptr, size_t len, int need_write)
+{
+    if (!ptr || !len) return 0;
+    mach_vm_address_t cur = (mach_vm_address_t)(uintptr_t)ptr;
+    const mach_vm_size_t sz = (mach_vm_size_t)len;
+    if (sz > UINT64_MAX - cur) return 0;
+    const mach_vm_address_t end = cur + sz;
+    const vm_prot_t want = need_write ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
+    while (cur < end) {
+        mach_vm_address_t raddr = cur;
+        mach_vm_size_t rsize = 0;
+        natural_t rdepth = 0;
+        vm_region_submap_info_data_64_t rinfo;
+        mach_msg_type_number_t rcnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        while (rdepth < 16) {
+            rcnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+            raddr = cur;
+            rsize = 0;
+            if (mach_vm_region_recurse(mach_task_self(), &raddr, &rsize, &rdepth,
+                                       (vm_region_recurse_info_t)&rinfo, &rcnt) != KERN_SUCCESS ||
+                raddr > cur || rsize == 0)
+                return 0;
+            if (!rinfo.is_submap) break;
+            rdepth++;
+        }
+        if (rdepth >= 16 || (rinfo.protection & want) != want) return 0;
+        const mach_vm_address_t next = (rsize >= end - raddr) ? end : (raddr + rsize);
+        if (next <= cur) return 0;
+        cur = next;
+    }
+    return 1;
+}
 static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
 {
     if (b && b->_swc && b->_shadow.map) { nvmtl_swc_sync_in(b); return; }
     if (!b || !b->_hostPtr || b->_hostImmutable || !b->_b.map || !b->_hostLen) return;
+    // Read-only host copies already synced under nvmtl_host_reserve_lock in nvmtl_part_host_enter.
+    if (b->_hostReadOnly && b->_inflightHost) return;
+    if (!nvmtl_host_range_prot_ok(b->_hostPtr, b->_hostLen, 0)) {
+        b->_hostImmutable = 1;
+        static _Atomic unsigned warned;
+        if (atomic_fetch_add(&warned, 1) < 8)
+            nvlog("buffer_sync_in: host range %p (%zu B) unmapped/unreadable; keeping snapshot", b->_hostPtr, b->_hostLen);
+        return;
+    }
+    if (b->_hostReadOnly && memcmp(b->_b.map, b->_hostPtr, b->_hostLen) == 0) return;
+    // The GPU may have replaced the previous upload and the CPU may have
+    // restored the original bytes. Previous input cannot certify current GPU contents.
     const uint64_t t0 = nvmtl_perf_now();
     memcpy(b->_b.map, b->_hostPtr, b->_hostLen);
     nvmtl_perf_note(NVP_SYNCIN, t0, b->_hostLen);
@@ -9735,7 +11101,14 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
             if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_b, 0, &b->_shadow, 0, b->_b.size)) nvlog("commit: managed sync-out of %zu bytes FAILED", b->_b.size); }
         return;
     }
-    if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
+    if (!b || !b->_hostPtr || b->_hostImmutable || b->_hostReadOnly || !b->_b.map || !b->_hostLen) return;
+    if (!nvmtl_host_range_prot_ok(b->_hostPtr, b->_hostLen, 1)) {
+        b->_hostReadOnly = 1;
+        static _Atomic unsigned warned;
+        if (atomic_fetch_add(&warned, 1) < 8)
+            nvlog("buffer_sync_out: host range %p (%zu B) unmapped/non-writable; skipping writeback", b->_hostPtr, b->_hostLen);
+        return;
+    }
     const uint64_t t0 = nvmtl_perf_now();
     memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
     nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);

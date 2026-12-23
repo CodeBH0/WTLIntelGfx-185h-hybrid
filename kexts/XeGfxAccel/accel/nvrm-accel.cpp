@@ -286,6 +286,36 @@ class IOAccelXeGfxDRMClient : public IOUserClient {
         }
         return res;
     }
+    static const OSSymbol *symIoctl() {
+        static const OSSymbol *volatile s = nullptr;
+        const OSSymbol *v = __atomic_load_n(&s, __ATOMIC_ACQUIRE);
+        if (!v) {
+            const OSSymbol *c = OSSymbol::withCStringNoCopy("xgDrmIoctl");
+            if (c && !OSCompareAndSwapPtr(nullptr, (void *)c, (void *volatile *)&s)) c->release();
+            v = __atomic_load_n(&s, __ATOMIC_ACQUIRE);
+        }
+        return v;
+    }
+    static const OSSymbol *symOpen() {
+        static const OSSymbol *volatile s = nullptr;
+        const OSSymbol *v = __atomic_load_n(&s, __ATOMIC_ACQUIRE);
+        if (!v) {
+            const OSSymbol *c = OSSymbol::withCStringNoCopy("xgDrmOpen");
+            if (c && !OSCompareAndSwapPtr(nullptr, (void *)c, (void *volatile *)&s)) c->release();
+            v = __atomic_load_n(&s, __ATOMIC_ACQUIRE);
+        }
+        return v;
+    }
+    static const OSSymbol *symClose() {
+        static const OSSymbol *volatile s = nullptr;
+        const OSSymbol *v = __atomic_load_n(&s, __ATOMIC_ACQUIRE);
+        if (!v) {
+            const OSSymbol *c = OSSymbol::withCStringNoCopy("xgDrmClose");
+            if (c && !OSCompareAndSwapPtr(nullptr, (void *)c, (void *volatile *)&s)) c->release();
+            v = __atomic_load_n(&s, __ATOMIC_ACQUIRE);
+        }
+        return v;
+    }
     void closeAllRemoteMinors() {
         int toClose[kMaxRemoteMinors];
         unsigned n = 0;
@@ -300,13 +330,12 @@ class IOAccelXeGfxDRMClient : public IOUserClient {
         if (n == 0) return;
         IOService *res = residentService();
         if (!res) return;
-        const OSSymbol *fn = OSSymbol::withCStringNoCopy("xgDrmClose");
+        const OSSymbol *fn = symClose();
         for (unsigned i = 0; i < n; i++) {
             int err = 0;
             res->callPlatformFunction(fn, false, (void *)(uintptr_t)toClose[i],
                                       (void *)(intptr_t)fOwnerPid, nullptr, &err);
         }
-        if (fn) fn->release();
     }
 public:
     bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE {
@@ -334,21 +363,17 @@ public:
         if (sel == 0) {
             if (a->scalarInputCount != 3 || a->scalarOutputCount != 1) return kIOReturnBadArgument;
             int err = EIO;
-            const OSSymbol *fn = OSSymbol::withCStringNoCopy("xgDrmIoctl");
-            IOReturn r = res->callPlatformFunction(fn, false, (void *)(uintptr_t)a->scalarInput[0],
+            IOReturn r = res->callPlatformFunction(symIoctl(), false, (void *)(uintptr_t)a->scalarInput[0],
                                                    (void *)(uintptr_t)a->scalarInput[1],
                                                    (void *)(uintptr_t)a->scalarInput[2], &err);
-            if (fn) fn->release();
             a->scalarOutput[0] = (uint64_t)err;
             return r;
         }
         if (sel == 2) {   // xgDrmOpen(drm_minor) -> (errno, minor)
             if (a->scalarInputCount != 1 || a->scalarOutputCount != 2) return kIOReturnBadArgument;
             int err = EIO, minor = -1;
-            const OSSymbol *fn = OSSymbol::withCStringNoCopy("xgDrmOpen");
-            IOReturn r = res->callPlatformFunction(fn, false, (void *)(uintptr_t)a->scalarInput[0],
+            IOReturn r = res->callPlatformFunction(symOpen(), false, (void *)(uintptr_t)a->scalarInput[0],
                                                    &minor, nullptr, &err);
-            if (fn) fn->release();
             if (r == kIOReturnSuccess && err == 0 && minor >= 0) {
                 bool stored = false;
                 IOLockLock(fLock);
@@ -358,10 +383,8 @@ public:
                 IOLockUnlock(fLock);
                 if (!stored) {
                     int cerr = 0;
-                    const OSSymbol *cfn = OSSymbol::withCStringNoCopy("xgDrmClose");
-                    res->callPlatformFunction(cfn, false, (void *)(uintptr_t)minor,
+                    res->callPlatformFunction(symClose(), false, (void *)(uintptr_t)minor,
                                               (void *)(intptr_t)fOwnerPid, nullptr, &cerr);
-                    if (cfn) cfn->release();
                     err = EMFILE;
                     minor = -1;
                 }
@@ -381,10 +404,8 @@ public:
             IOLockUnlock(fLock);
             if (!found) { a->scalarOutput[0] = (uint64_t)EBADF; return kIOReturnSuccess; }
             int err = EIO;
-            const OSSymbol *fn = OSSymbol::withCStringNoCopy("xgDrmClose");
-            IOReturn r = res->callPlatformFunction(fn, false, (void *)(uintptr_t)minor,
+            IOReturn r = res->callPlatformFunction(symClose(), false, (void *)(uintptr_t)minor,
                                                    (void *)(intptr_t)fOwnerPid, nullptr, &err);
-            if (fn) fn->release();
             a->scalarOutput[0] = (uint64_t)err;
             return r;
         }
@@ -731,6 +752,22 @@ public:
                  when, i, *(const volatile uint8_t *)(p + 0x298), *(const volatile uint8_t *)(p + 0x282));
         }
     }
+    void *findPipeForFB(IOService *fb, unsigned *outIdx = nullptr) {
+        if (!fDM || !fb) return nullptr;
+        uint8_t *dm = (uint8_t *)fDM;
+        unsigned n = fDM->getFramebufferCount();
+        if (n > 16) n = 16;
+        for (unsigned k = 0; k < n; k++) {
+            void *p = *(void *const volatile *)(dm + 0x88 + 8 * k);
+            if (!p) continue;
+            IOService *pfb = *(IOService *const volatile *)((const uint8_t *)p + 0x98);
+            if (pfb == fb) {
+                if (outIdx) *outIdx = k;
+                return p;
+            }
+        }
+        return nullptr;
+    }
     unsigned registerPendingLocked(const char *why) {
         unsigned added = 0;
         for (unsigned i = 0; i < kNvMaxFB; i++) {
@@ -745,20 +782,39 @@ public:
                          "this walk", why, i, gNvHeadsPublished);
                 break;
             }
-            if (fFBRegistered & (1u << i)) continue;
+            if ((fFBRegistered & (1u << i)) && (gNvHeadsPiped & (1u << i))) continue;
             if (i == 4 && !gNvIgpu) break;   // the Intel panel waits for debug.xegfxaccel_igpu=1
+            unsigned pidx = 0;
+            if (void *existing = findPipeForFB(fb, &pidx)) {
+                fFBRegistered |= 1u << i;
+                gNvHeadsRegistered = fFBRegistered;
+                gNvHeadsPiped |= 1u << i;
+                ALOG("  %s: index %u (%s) already piped at pipe %u (%p), count %u",
+                     why, i, fb->getName(), pidx, existing, fDM->getFramebufferCount());
+                added++;
+                continue;
+            }
             unsigned b = fDM->getFramebufferCount();
             ALOG("  %s: calling found_framebuffer(%s index %u) -- count before %u", why, fb->getName(), i, b);
             fDM->found_framebuffer((IOFramebuffer *)fb);
             unsigned c = fDM->getFramebufferCount();
-            fFBRegistered |= 1u << i;
-            gNvHeadsRegistered = fFBRegistered;
             if (c != b + 1) {
+                if (void *matched = findPipeForFB(fb, &pidx)) {
+                    fFBRegistered |= 1u << i;
+                    gNvHeadsRegistered = fFBRegistered;
+                    gNvHeadsPiped |= 1u << i;
+                    ALOG("  %s: index %u -- count went %u -> %u (concurrent family add); matched pipe %u (%p)",
+                         why, i, b, c, pidx, matched);
+                    added++;
+                    continue;
+                }
                 ALOG("  %s: index %u -- count went %u -> %u; the family did not add it (already known, or the cap "
                      "accel+0xcb0 = %u refused it). Stopping here so no later head takes this one's pipe number.",
                      why, i, b, c, *(const volatile uint32_t *)((const uint8_t *)this + 0xcb0));
                 break;
             }
+            fFBRegistered |= 1u << i;
+            gNvHeadsRegistered = fFBRegistered;
             uint8_t *dm = (uint8_t *)fDM;
             void *pipe = (b < 16) ? *(void *const volatile *)(dm + 0x88 + 8 * b) : nullptr;
             if (!pipe) {
@@ -770,6 +826,13 @@ public:
             }
             IOService *pfb = *(IOService *const volatile *)((const uint8_t *)pipe + 0x98);
             if (pfb != fb) {
+                if (void *matched = findPipeForFB(fb, &pidx)) {
+                    ALOG("  %s: index %u -- slot %u drives %p, matched %s at pipe %u (%p), count %u",
+                         why, i, b, pfb, fb->getName(), pidx, matched, c);
+                    gNvHeadsPiped |= 1u << i;
+                    added++;
+                    continue;
+                }
                 ALOG("  %s: index %u -- pipe %u (%p) drives %p, not %s %p; keeping the pipe (it is real), stopping "
                      "the walk so no later head's pipe number is off by this one", why, i, b, pipe, pfb, fb->getName(), fb);
                 break;
@@ -782,7 +845,7 @@ public:
     }
     void onCountGrewLocked(bool sendModeChange = true) {
         if (sendModeChange) deliverModeChange();
-        else ALOG("  deferring deliverModeChange until IOFramebuffer::enableController() completes");
+        else ALOG("  automatic head 4 registration uses IOGraphics mode notifications");
         gNvAccelArmed = 1;
         if (fMetalPlugin && !getProperty("MetalPluginName")) {
             setProperty("MetalPluginName", fMetalPlugin);
@@ -801,54 +864,41 @@ public:
         registerFramebufferLocked(how);
         if (fRegLock) IOLockUnlock(fRegLock);
     }
-    bool autoArmHead4(bool *outNeedModeChange) {
-        if (outNeedModeChange) *outNeedModeChange = false;
+    bool autoArmHead4() {
         if (!fDM) return false;
         IOService *fb = fFBs[4];
         if (!fb) return false;
         for (int w = 0; w < 60 && !fb->getProperty("IOFBDependentIndex"); w++) IOSleep(50);
+        // Let IOGraphics/IOAccelDisplayMachine2's own matching burst settle so we
+        // don't race found_framebuffer() on the exact same millisecond as start().
+        IOSleep(50);
         gNvScanout = 1;
         if (fRegLock) IOLockLock(fRegLock);
         unsigned before = fDM->getFramebufferCount();
-        registerPendingLocked("auto-arm");
-        unsigned after = fDM->getFramebufferCount();
-        bool ctrlReady = (fb->getProperty("XeGfxControllerReady") == kOSBooleanTrue);
-        if (after > before) {
-            onCountGrewLocked(ctrlReady);
-            if (!ctrlReady && outNeedModeChange) *outNeedModeChange = true;
-        }
+        unsigned added = registerPendingLocked("auto-arm");
+        // IOGraphics sends will/did from framebuffer open and from modesets.
+        // A second pair from this thread can take the accelerator gate and
+        // then wait for the IOGraphics gate held by WindowServer's modeset.
+        if (fDM->getFramebufferCount() > before || (added > 0 && !gNvAccelArmed))
+            onCountGrewLocked(false);
         if (fRegLock) IOLockUnlock(fRegLock);
         return (gNvHeadsPiped & (1u << 4)) != 0;
-    }
-    void waitControllerAndDeliverModeChange() {
-        IOService *fb = fFBs[4];
-        if (!fb) return;
-        for (int w = 0; w < 3000; w++) {
-            if (fb->getProperty("XeGfxControllerReady") == kOSBooleanTrue) {
-                if (fRegLock) IOLockLock(fRegLock);
-                deliverModeChange();
-                if (fRegLock) IOLockUnlock(fRegLock);
-                ALOG("auto-arm: XeGfxControllerReady observed after %d ms, deliverModeChange() completed", w * 10);
-                return;
-            }
-            IOSleep(10);
-        }
-        ALOG("auto-arm: timed out waiting 30 s for XeGfxControllerReady; skipping deliverModeChange()");
     }
     bool registerFramebufferLocked(int how) {
         if (!fDM) { ALOG("registerFramebuffer(%d): no display machine", how); return false; }
         if (!fFB) { ALOG("registerFramebuffer(%d): no framebuffer has published yet", how); return false; }
         unsigned before = fDM->getFramebufferCount();
+        unsigned added = 0;
         ALOG("registerFramebuffer(%d): framebuffer count before = %u", how, before);
         if (how == 2) {
             if (before != 0) ALOG("  already %u -- refusing to re-run the family's sweep", before);
             else { ALOG("  re-running IOAccelDisplayMachine::start(pci) -- the family's own sweep"); fDM->start(fPCI); }
         } else {
-            registerPendingLocked("sysctl");
+            added = registerPendingLocked("sysctl");
         }
         unsigned after = fDM->getFramebufferCount();
         ALOG("  framebuffer count after = %u", after);
-        if (after > before) { onCountGrewLocked(); return true; }
+        if (after > before || (added > 0 && !gNvAccelArmed)) { onCountGrewLocked(); return true; }
         return false;
     }
     const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
@@ -1116,7 +1166,9 @@ public:
                    "IOService::attach starts sleeping)", n, (unsigned)NV_CARRIERS); }
             enableFromHook("start");
             fPCI = OSDynamicCast(IOPCIDevice, provider);
+#ifndef NMX_XEGFX
             startTemperature();
+#endif
             ALOG("display machine framebuffer count after the family sweep = %u", fDM ? fDM->getFramebufferCount() : 0xFFFFFFFFu);
             fRegLock = IOLockAlloc();
             ALOG("multi-head: up to %u heads, registration lock %p%s", kNvMaxFB, fRegLock,
@@ -1578,6 +1630,7 @@ static void nvAccelSurfScanoutSync(IOSurface *s);
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static bool nvSurfWaitReady(unsigned int id);
+static bool nvSurfSnapshot(unsigned id, unsigned *seq);
 static void nvAccelIopHome(IOService *fb, unsigned head);
 #ifdef NMX_XEGFX
 // <wtl>
@@ -1854,7 +1907,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         // stale, one-colour buffer on the panel every other frame: full-screen flicker, 5 of 40 flicker recordings
         // (1.13-1.14.1), nvaccel_iop_blank about half of every copied frame, never on machines whose frames all flip.
         // Such a frame now keeps the previous picture on the panel instead.
-        nvSurfWaitReady(s->getSurfaceID());   // a copied frame is read here, so its GPU work must be done first
+        if (!nvSurfWaitReady(s->getSurfaceID())) return kIOReturnSuccess;
         if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
         const unsigned fmt = s->getPixelFormat();
         if (fmt != 0x42475241u) NVIOP_FAIL(kIOReturnUnsupported, "surface 0x%x format 0x%08x is not BGRA", s->getSurfaceID(), fmt);
@@ -1951,14 +2004,9 @@ static void nvXeAutoArmWork(thread_call_param_t, thread_call_param_t)
 {
     NVAccel *a = NVAccel::gAccel;
     if (!a || gNvHeadless) return;
-    bool needModeChange = false;
-    if (a->autoArmHead4(&needModeChange)) {
-        if (!gNvIop) {
-            nvAccelSetIop(a, 1);
-            ALOG("auto-arm: head 4 display pipe + iop=1 ready before WindowServer");
-        }
-        if (needModeChange)
-            a->waitControllerAndDeliverModeChange();
+    if (a->autoArmHead4() && !gNvIop) {
+        nvAccelSetIop(a, 1);
+        ALOG("auto-arm: head 4 display pipe + iop=1 ready");
     }
 }
 static void nvXeScheduleAutoArm(void)
@@ -2064,8 +2112,12 @@ static int    gIopAsync = 1;
  * waits for that here: on the async flip thread for a zero-copy flip, before reading for a copied frame. A mark answers
  * 0 while this is on; the plugin keeps WindowServer's own wait when it answers anything else.
  */
+#ifdef NMX_XEGFX
+static int gSurfGpuOn = 1;   // Intel ANV: xeflip waits for GPU ready mark off ws_main_thread (tunable live via surface_gpu_on=0)
+#else
 static int gSurfGpuOn = 1;
-static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
+#endif
+static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts, gCntSurfWaitSlow, gCntSurfWaitVSlow;
 static int gSurfWaitMaxUs;
 // <wsmark> 0.9.5 diagnostics. 2026-11-03 14:55: with the plugin's 'XGDR' marks, 305 swaps timed out waiting for a ready
 // mark and the Dock vanished. A late completion shows as a ready mark for a surface whose timeout already cleared it
@@ -2089,9 +2141,9 @@ static void nvSurfToNote(unsigned int id)   // surface lock held
     for (unsigned j = 0; j < 8 && w >= 0 && (unsigned)w < sizeof gSurfToStr; j++)
         if (gSurfTo[j].id) w += snprintf(gSurfToStr + w, sizeof gSurfToStr - (size_t)w, "%s%#x x%u", w ? ", " : "", gSurfTo[j].id, gSurfTo[j].n);
 }
-static int gSurfGpuWaitMs = 250;   // tunable: heavy Space/fullscreen composites on iGPU can spike >100 ms; flip after bound
-static constexpr unsigned kSurfPendSlots = 64;
-struct NVSurfPending { unsigned int id; unsigned int seq; unsigned int waiters; };
+static int gSurfGpuWaitMs = 250;   // tunable: heavy Space/fullscreen composites on iGPU can spike >100 ms; keep the previous Intel frame on timeout
+static constexpr unsigned kSurfPendSlots = 256;
+struct NVSurfPending { unsigned int id; unsigned int seq; unsigned int waiters; bool expired; };
 static NVSurfPending gSurfPend[kSurfPendSlots];
 static unsigned int gSurfPendSeq;
 static volatile SInt32 gSurfPendActive;
@@ -2101,54 +2153,76 @@ static IOLock *nvSurfLock()
     if (!gSurfPendLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSurfPendLock)) IOLockFree(l); }
     return gSurfPendLock;
 }
-static void nvSurfMark(unsigned int id, bool pending)
+static unsigned gSurfOwnerEpoch;
+// A collision can only reject a frame. A pending/ready pair entirely
+// inside a copy or CLWB must still invalidate its pixel snapshot.
+static unsigned gSurfVersions[4096];
+static bool nvSurfSnapshot(unsigned id, unsigned *seq)
 {
     IOLock *l = nvSurfLock();
-    if (!l || !id) return;
+    if (!l || !id) return false;
     IOLockLock(l);
-    unsigned slot = kSurfPendSlots, oldest = 0;
+    *seq = gSurfVersions[id & 4095u];
+    bool ready = true;
+    for (unsigned i = 0; i < kSurfPendSlots; ++i)
+        if (gSurfPend[i].id == id) { ready = false; break; }
+    IOLockUnlock(l);
+    return ready;
+}
+static bool nvSurfMark(unsigned int id, bool pending)
+{
+    IOLock *l = nvSurfLock();
+    if (!l || !id) return false;
+    IOLockLock(l);
+    unsigned slot = kSurfPendSlots;
     for (unsigned i = 0; i < kSurfPendSlots; i++) {
         if (gSurfPend[i].id == id) { slot = i; break; }
         if (slot == kSurfPendSlots && !gSurfPend[i].id) slot = i;
-        if ((int)(gSurfPend[i].seq - gSurfPend[oldest].seq) < 0) oldest = i;
     }
     bool late = false;
     if (pending) {
-        if (slot == kSurfPendSlots) slot = oldest;   // 64 surfaces in flight at once is not a compositor; the oldest mark goes
+        // Never displace a live writer. A refused mark forces synchronous publication.
+        if (slot == kSurfPendSlots) { IOLockUnlock(l); return false; }
         const bool wasEmpty = (gSurfPend[slot].id == 0);
-        if (!wasEmpty && gSurfPend[slot].id != id && gSurfPend[slot].waiters > 0)
-            IOLockWakeup(l, (event_t)&gSurfPend[slot], false);
+        gSurfPend[slot].expired = false;
         gSurfPend[slot].id = id; gSurfPend[slot].seq = ++gSurfPendSeq;
+        gSurfVersions[id & 4095u] = gSurfPendSeq;
         if (wasEmpty) OSIncrementAtomic(&gSurfPendActive);
     } else if (slot < kSurfPendSlots && gSurfPend[slot].id == id) {
+        late = gSurfPend[slot].expired;
         gSurfPend[slot].id = 0;
         OSDecrementAtomic(&gSurfPendActive);
         if (gSurfPend[slot].waiters > 0) IOLockWakeup(l, (event_t)&gSurfPend[slot], false);
-    } else late = true;   // <wsmark> ready for a surface not pending: its timeout cleared it first (or a second ready)
+    } else late = true;   // <wsmark> ready for a surface not pending: duplicate or refused mark
     IOLockUnlock(l);
     OSAddAtomic64(1, &gCntSurfMarks);
     OSAddAtomic64(1, pending ? &gCntSurfPend : late ? &gCntSurfReadyLate : &gCntSurfReady);
-    if (late && gSurfLateLogged < 16) { gSurfLateLogged++; ALOG("surface marks: ready for surface %#x, which was not pending (after its timeout?) [%u/16]", id, gSurfLateLogged); }
+    if (late && gSurfLateLogged < 16) { gSurfLateLogged++; ALOG("surface marks: late ready for %#x [%u/16]", id, gSurfLateLogged); }
+    return true;
 }
 static bool nvSurfWaitReady(unsigned int id)
 {
     IOLock *l = gSurfPendLock;
-    if (!l || !id || !gSurfGpuOn || __atomic_load_n(&gSurfPendActive, __ATOMIC_ACQUIRE) <= 0) return true;   // fast-path: no marks active
+    if (!l || !id || __atomic_load_n(&gSurfPendActive, __ATOMIC_ACQUIRE) <= 0) return true;   // fast-path: no marks active
     bool waited = false, ready = true;
     uint64_t start = 0, deadline = 0;
     const unsigned waitMs = gSurfGpuWaitMs < 20 ? 20u : (gSurfGpuWaitMs > 2000 ? 2000u : (unsigned)gSurfGpuWaitMs);
     IOLockLock(l);
+    const unsigned epoch = gSurfOwnerEpoch;
     for (;;) {
+        if (epoch != gSurfOwnerEpoch) { ready = false; break; }
         unsigned i = 0;
         while (i < kSurfPendSlots && gSurfPend[i].id != id) i++;
         if (i == kSurfPendSlots) break;
+        if (gSurfPend[i].expired) { ready = false; break; }
         if (!start) {
             start = mach_absolute_time();
             clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
         }
         if (mach_absolute_time() >= deadline) {
-            gSurfPend[i].id = 0;
-            OSDecrementAtomic(&gSurfPendActive);
+            // A missed deadline ends the swap, not the GPU write. Other readers
+            // must also keep the previous frame until the actual ready mark.
+            gSurfPend[i].expired = true;
             if (gSurfPend[i].waiters > 0) IOLockWakeup(l, (event_t)&gSurfPend[i], false);
             ready = false; nvSurfToNote(id); break;
         }
@@ -2162,11 +2236,13 @@ static bool nvSurfWaitReady(unsigned int id)
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
         const int us = (int)(ns / 1000);
         if (us > gSurfWaitMaxUs) gSurfWaitMaxUs = us;
+        if (us > 8000) OSAddAtomic64(1, &gCntSurfWaitSlow);
+        if (us > 32000) OSAddAtomic64(1, &gCntSurfWaitVSlow);
         OSAddAtomic64(1, ready ? &gCntSurfWaits : &gCntSurfTimeouts);
     }
     if (!ready && gSurfToLogged < 32) {
         gSurfToLogged++;
-        ALOG("surface marks: no ready mark for surface %#x in %u ms, swapped anyway (pending %lld, ready %lld, late %lld) [%u/32]",
+        ALOG("surface marks: no ready mark for surface %#x in %u ms (pending %lld, ready %lld, late %lld) [%u/32]",
              id, waitMs, (long long)gCntSurfPend, (long long)gCntSurfReady, (long long)gCntSurfReadyLate, gSurfToLogged);
     }
     return ready;
@@ -2176,11 +2252,13 @@ ACCEL_SYSCTL(INT, ACCEL_OID(surface_gpu), CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfGpu
 ACCEL_SYSCTL(INT, ACCEL_OID(surface_gpu_on), CTLFLAG_RW | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "0 = WindowServer waits for its own composites again (the plugin re-asks every second)");
 NVACCEL_CNT(surface_gpu_marks,    gCntSurfMarks,    "pending/ready marks from WindowServer");
 NVACCEL_CNT(surface_gpu_waits,    gCntSurfWaits,    "swaps that waited here for their composite to finish");
-NVACCEL_CNT(surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within 100 ms");
+NVACCEL_CNT(surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite missed the configured deadline");
+NVACCEL_CNT(surface_gpu_wait_slow, gCntSurfWaitSlow, "swaps that waited more than 8 ms here for a composite");
+NVACCEL_CNT(surface_gpu_wait_vslow, gCntSurfWaitVSlow, "swaps that waited more than 32 ms here for a composite");
 ACCEL_SYSCTL(INT, ACCEL_OID(surface_gpu_wait_max_us), CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfWaitMaxUs, 0, "longest swap wait for a composite, us");
 NVACCEL_CNT(surface_gpu_pend,       gCntSurfPend,      "pending marks (a WindowServer composite committed)");
 NVACCEL_CNT(surface_gpu_ready,      gCntSurfReady,     "ready marks that cleared a pending surface");
-NVACCEL_CNT(surface_gpu_ready_late, gCntSurfReadyLate, "ready marks for a surface no longer pending (after its timeout)");
+NVACCEL_CNT(surface_gpu_ready_late, gCntSurfReadyLate, "ready marks after timeout or without a pending writer");
 ACCEL_SYSCTL(STRING, ACCEL_OID(surface_gpu_timeout_ids), CTLFLAG_RD | CTLFLAG_LOCKED, gSurfToStr, sizeof gSurfToStr,
               "surfaces whose swap timed out waiting for a ready mark, with counts (8 most frequent)");
 static SInt64 gCntIopAsync, gCntIopAsyncRefused, gCntIopAsyncDrop;
@@ -2243,6 +2321,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(surface_gpu_wait_ms)));
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(surface_gpu_marks))); sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(surface_gpu_waits)));
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(surface_gpu_timeouts))); sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(surface_gpu_wait_max_us)));
+    sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(surface_gpu_wait_slow))); sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(surface_gpu_wait_vslow)));
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(surface_gpu_pend)));     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(surface_gpu_ready)));   // <wsmark>
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(surface_gpu_ready_late))); sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(surface_gpu_timeout_ids)));
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(iop_async_refused))); sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(iop_async_drop)));
@@ -2456,13 +2535,44 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
 }
 // The marks arrive through NVK's surface escape (NVRM_ESC_SURF_DIRTY with plane NVRM_SS_PLANE_GPU_MARK | pending): the
 // WindowServer sandbox denies sysctl writes. Only WindowServer's own marks are taken, so no other process can hold a swap.
+static int gWsPid;
+static task_t volatile gWsTaskCache = nullptr;
 static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
 {
-    if (!gSurfGpuOn) return NVRM_SS_OFF;
-    char nm[32] = { 0 };
-    proc_selfname(nm, sizeof nm);
-    if (strcmp(nm, "WindowServer")) return NVRM_SS_OFF;
-    if (p->surfaceID) nvSurfMark(p->surfaceID, (p->plane & 1u) != 0);
+    const bool pending = (p->plane & 1u) != 0;
+    if (!gSurfGpuOn) {
+        if (!pending && p->surfaceID && __atomic_load_n(&gSurfPendActive, __ATOMIC_ACQUIRE) > 0) {
+            task_t task = current_task();
+            if (task && task == __atomic_load_n(&gWsTaskCache, __ATOMIC_ACQUIRE))
+                nvSurfMark(p->surfaceID, false);
+        }
+        return NVRM_SS_OFF;
+    }
+    task_t task = current_task();
+    if (!task || task != __atomic_load_n(&gWsTaskCache, __ATOMIC_ACQUIRE) || proc_selfpid() != __atomic_load_n(&gWsPid, __ATOMIC_ACQUIRE)) {
+        char nm[32] = { 0 };
+        proc_selfname(nm, sizeof nm);
+        if (strcmp(nm, "WindowServer")) return NVRM_SS_OFF;
+        IOLock *l = nvSurfLock();
+        if (!l || !task) return NVRM_SS_OFF;
+        const int pid = proc_selfpid();
+        IOLockLock(l);
+        if (task != gWsTaskCache || pid != gWsPid) {
+            ++gSurfOwnerEpoch;
+            ++gSurfPendSeq;
+            for (unsigned &v : gSurfVersions) v = gSurfPendSeq;
+            for (unsigned i = 0; i < kSurfPendSlots; ++i) {
+                if (!gSurfPend[i].id) continue;
+                gSurfPend[i].id = 0;
+                OSDecrementAtomic(&gSurfPendActive);
+                if (gSurfPend[i].waiters) IOLockWakeup(l, (event_t)&gSurfPend[i], false);
+            }
+            __atomic_store_n(&gWsPid, pid, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWsTaskCache, task, __ATOMIC_RELEASE);
+        }
+        IOLockUnlock(l);
+    }
+    if (p->surfaceID && !nvSurfMark(p->surfaceID, pending)) return NVRM_SS_OFF;
     return 0;
 }
 #ifdef NMX_XEGFX
@@ -2603,7 +2713,11 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     }
     // a CPU lock that arrives while WindowServer's GPU is still writing this surface waits for that write first, as a
     // normal IOSurfaceLock does on Apple's drivers (the commit marked it pending; see nvmtl_ws_mark_pending)
-    nvSurfWaitReady(_ZNK9IOSurface12getSurfaceIDEv(surf));
+    if (!nvSurfWaitReady(_ZNK9IOSurface12getSurfaceIDEv(surf))) {
+        if (out) *out = false;
+        gNVSVPageoffFail++;
+        return;
+    }
     IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
     if (!md || md->prepare(kIODirectionNone) != kIOReturnSuccess) {
         gNVSVPageoffFail++;
@@ -2774,11 +2888,11 @@ static void nvAccelIopAsyncRun(void *p0, void *)
     const unsigned head = (unsigned)(e - gIopAs);
     IOSurface *s = e->s; e->s = nullptr;
   again:
-    nvSurfWaitReady(s->getSurfaceID());   // WindowServer did not wait for this composite; the flip does, off its thread
-    const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
+    const bool gpuReady = nvSurfWaitReady(s->getSurfaceID());
+    const OSSymbol *sym = gpuReady ? OSSymbol::withCStringNoCopy("nvFlipToSurfacePure") : nullptr;
     IOReturn rr = sym ? e->fb->callPlatformFunction(sym, false, &e->f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();
-    const int outcome = nvAccelFlipOutcome(rr);
+    const int outcome = gpuReady ? nvAccelFlipOutcome(rr) : kNvFlipKept;
     if (outcome == kNvFlipShown) {
         gIopAsyncRefuseRun = 0;
         if (gIopFlipPrev[head]) ((OSObject *)gIopFlipPrev[head])->release();
@@ -2900,7 +3014,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     struct NVRMFlipRequest f; nvSVZero(&f, sizeof f);
     f.version = NVRM_FLIP_ABI_VERSION; f.kapiMemory = kmem; f.allocationCookie = vm->fAllocationCookie; f.width = (unsigned)W; f.height = (unsigned)H; f.pitch = (unsigned)P;
     if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
-    nvSurfWaitReady(s->getSurfaceID());
+    if (!nvSurfWaitReady(s->getSurfaceID())) { OSAddAtomic64(1, &gCntIopLate); return true; }
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
     IOReturn rr = sym ? fb->callPlatformFunction(sym, false, &f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();
@@ -2999,7 +3113,9 @@ static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head)
     }
     if (head >= kNvMaxFB) return true;
     if (ready) { gIopCopyHeld[head] = 0; return true; }
+#ifndef NMX_XEGFX
     if (++gIopCopyHeld[head] > 4) { gIopCopyHeld[head] = 0; return true; }
+#endif
     OSAddAtomic64(1, &gCntIopCopySkip);
     return false;
 }

@@ -25,11 +25,12 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
 }
 @class NVMTLHeap;
 @interface NVMTLBuffer : NSObject <MTLBuffer> { @public nvk_buffer _b; MTLStorageMode _storage; NVMTLHeap *_heap; NSUInteger _heapOffset;
-    void *_hostPtr; size_t _hostLen; id _hostDealloc; uint8_t _hostImmutable;
+    void *_hostPtr; size_t _hostLen; id _hostDealloc; uint8_t _hostImmutable, _hostReadOnly, _inflightHostWrite; uint32_t _inflightHost;
     NVMTLHeap *_subHeap; NSUInteger _subCharge; BOOL _aliased;
     nvk_buffer _shadow; int _syncOut; int _zshadow;
     void *_swc;   /* nvmtl_swc*: this Shared buffer has a VRAM working copy (_b) and its system-memory side in _shadow */
     NSUInteger _dirtyLo, _dirtyHi; } @end
+int nvmtl_host_range_prot_ok(const void *ptr, size_t len, int need_write);
 #include <sched.h>
 static inline void nvmtl_buf_settle(NVMTLBuffer *b) {
     if (!__atomic_load_n(&b->_zshadow, __ATOMIC_ACQUIRE)) return;
@@ -133,7 +134,7 @@ extern id gNVMTLMainDevice;
 @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
   NSError *_cbError;
   NSMutableDictionary *_userDictionary;
-  @public nvk_cmdbuf _c; NVMTLCommandQueue *_queue; BOOL _committed, _commitMarking, _partsRetiring; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;
+  @public nvk_cmdbuf _c; NVMTLCommandQueue *_queue; BOOL _committed, _commitMarking, _wsMustWait, _wsHostCopies, _partsRetiring; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;
   NVMTLTexture *_present;
   NSMutableArray *_presentations;
   NSMutableArray *_handlers;
@@ -142,6 +143,7 @@ extern id gNVMTLMainDevice;
   NSMutableSet *_surfDirty;
   NSMutableSet *_surfOverwrites; // contents defined by writes recorded in this command buffer
   NSMutableSet *_surfWaited;     // root IOSurface textures already checked for foreign NVMTLBusyAt in this CB
+  NSMutableSet *_hostWritten;    // writable _hostPtr buffers (without _shadow.map) potentially written by GPU in current part
   unsigned _nEnc, _nEnd, _nHandlers, _nStatus, _nEnqueue, _nLabel, _nPresent, _nWait;
   unsigned _nEncSealed;
   CFTimeInterval _gpuStart, _gpuEnd;
@@ -222,6 +224,7 @@ int nvmtl_gpu_icb_on(void);
   // ~2.5 us of host time per dispatch against Apple's ~0.3 us). _baN: 0 unbound, 2 = buffer+offset, 4 = setBytes form.
   __strong id _baObj[NVMTL_NBUFAT]; NSUInteger _baOff[NVMTL_NBUFAT], _baLen[NVMTL_NBUFAT], _baBase[NVMTL_NBUFAT];
   uint8_t _baN[NVMTL_NBUFAT];
+  uint32_t _cHostMask;
   NSMutableSet *_resources;
   NSMutableDictionary *_sassTextures, *_sassSamplers;   // by Metal index, for kernels run from machine code
 } @end
@@ -231,7 +234,7 @@ int nvmtl_gpu_icb_on(void);
 uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int *instance, uint32_t *instance_count, NSMutableSet *track);
 #define NVMTL_NBUFAT 32   /* buffer argument indices an encoder tracks (Metal has 31) */
 @interface NVMTLRenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
-  @public NVMTLCommandBuffer *_cb; NVMTLTexture *_target; float _clear[4]; BOOL _begun;
+  @public NVMTLCommandBuffer *_cb; NVMTLTexture *_target, *_tileOutput; float _clear[4]; BOOL _begun;
   NVMTLTexture *_resolve; uint32_t _passSamples;
   int _cull; uint32_t _passFmt; int _passDepth;
   uint32_t _load; BOOL _hasVP, _hasSC; float _vp[6]; uint32_t _sc[4];
@@ -253,6 +256,12 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
   BOOL _visActive, _visPending;
   NSMutableArray *_visRecords;
   nvk_pass _pass; nvk_rtsig _passSig; BOOL _hasRef, _refused;
+  NVMTLTexture *_snap; BOOL _selfTex;
+  uint64_t _vSnapMask, _fSnapMask;
+  BOOL _snapBoundHigh, _snapSyncPending, _snapNeedBarrier, _snapClearedForPass;
+  BOOL _fbLoop, _fbLoopDirty;
+  uint8_t _tlSlot1;
+  uint32_t _vHostMask, _fHostMask;
 } @end
 @interface NVMTLRenderCommandEncoder ()
 // this class's own implementation, which the deferred encoder replays a recorded two-argument call into
@@ -308,7 +317,17 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLLibrary () { @public NSString *_label; } @end
 @interface NVMTLCommandQueue () { @public NSString *_label; } @end
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
-@interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; const void *_surfWaitedFast[64]; uint8_t _surfWaitedFastN; } @end
+@interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; const void *_surfWaitedFast[64]; uint8_t _surfWaitedFastN; uint32_t _xeKinds;
+  NVMTLTexture *_tlRoot[4], *_tlSrc[4], *_tlShadow[4]; uint32_t _tlUseSeq[4], _tlUseClock; uint8_t _tlActiveN; NSMutableArray *_tlHeld;
+  uint32_t _tlSids[8]; uint16_t _tlSidWrites[8], _tlSidDraws[8];
+  uint8_t _tlSidFirstEnc[8], _tlSidHeavy[8], _tlSidStarted[8], _tlSidCount;
+  NVMTLTexture *_snapRoot[8], *_snapTex[8];
+  uint8_t _snapValid[8], _snapDirty[8], _snapAny, _snapNext;
+  uint32_t _snapX0[8], _snapY0[8], _snapX1[8], _snapY1[8]; } @end
+void nvmtl_tileload_flush(NVMTLCommandBuffer *cb);
+void nvmtl_tileload_flush_slot(NVMTLCommandBuffer *cb, int slot);
+void nvmtl_tileload_release_cb(NVMTLCommandBuffer *cb);
+void nvmtl_cb_snap_invalidate(NVMTLCommandBuffer *cb, BOOL drop_refs);
 @interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; int _icA8, _icStex; size_t _icRow; } @end
 @interface NVMTLDepthStencilState () { @public NSString *_label; } @end
 @interface NVMTLSamplerState () { @public NSString *_label; } @end

@@ -78,6 +78,81 @@ xg_vm_x_alloc(unsigned long long size, unsigned long long physmask, int cache, v
 	return xg_vm_xnew(bmd, nullptr);
 }
 
+static SInt32 xg_vm_nc_logs;
+
+extern "C" xg_vm_xmem_t
+xg_vm_x_alloc_nc(unsigned long long size, int cache, void **kva,
+    unsigned long long *seg_pa, unsigned int *seg_npages, unsigned int max_segs, unsigned int *out_nsegs)
+{
+	IOBufferMemoryDescriptor *bmd;
+	unsigned long long off = 0;
+	unsigned int nsegs = 0;
+	IOReturn ret;
+
+	if (size == 0 || (size & PAGE_MASK) != 0 || max_segs == 0)
+		return nullptr;
+	bmd = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+	    kIODirectionInOut | kIOMemoryMapperNone | xg_vm_cacheopt(cache), (vm_size_t)size, PAGE_SIZE);
+	if (bmd == nullptr) {
+		if (OSIncrementAtomic(&xg_vm_nc_logs) < 8)
+			xg_printf("xegfx: vm: alloc_nc inTaskWithOptions(%llu) failed\n", size);
+		return nullptr;
+	}
+	if ((ret = bmd->prepare()) != kIOReturnSuccess) {
+		if (OSIncrementAtomic(&xg_vm_nc_logs) < 8)
+			xg_printf("xegfx: vm: alloc_nc prepare(%llu) failed 0x%x\n", size, ret);
+		bmd->release();
+		return nullptr;
+	}
+	void *bytes = bmd->getBytesNoCopy();
+	if (bytes == nullptr || (((uintptr_t)bytes) & PAGE_MASK) != 0) {
+		if (OSIncrementAtomic(&xg_vm_nc_logs) < 8)
+			xg_printf("xegfx: vm: alloc_nc bad kva %p for %llu\n", bytes, size);
+		bmd->complete();
+		bmd->release();
+		return nullptr;
+	}
+	while (off < size) {
+		IOByteCount seglen = 0;
+		addr64_t p = bmd->getPhysicalSegment((IOByteCount)off, &seglen, kIOMemoryMapperNone);
+		if (p == 0 || (p & PAGE_MASK) != 0 || seglen < PAGE_SIZE || (seglen & PAGE_MASK) != 0) {
+			if (OSIncrementAtomic(&xg_vm_nc_logs) < 8)
+				xg_printf("xegfx: vm: alloc_nc bad seg off %llu pa 0x%llx len %llu\n",
+				    off, (unsigned long long)p, (unsigned long long)seglen);
+			bmd->complete();
+			bmd->release();
+			return nullptr;
+		}
+		if ((unsigned long long)seglen > size - off)
+			seglen = (IOByteCount)(size - off);
+		unsigned int np = (unsigned int)(seglen >> PAGE_SHIFT);
+		if (nsegs > 0 && seg_pa[nsegs - 1] + ((unsigned long long)seg_npages[nsegs - 1] << PAGE_SHIFT) == p) {
+			seg_npages[nsegs - 1] += np;
+		} else {
+			if (nsegs >= max_segs) {
+				bmd->complete();
+				bmd->release();
+				return nullptr;
+			}
+			seg_pa[nsegs] = p;
+			seg_npages[nsegs] = np;
+			nsegs++;
+		}
+		off += (unsigned long long)np << PAGE_SHIFT;
+	}
+	xg_vm_xmem_t xm = (xg_vm_xmem_t)IOMallocZero(sizeof(*xm));
+	if (xm == nullptr) {
+		bmd->complete();
+		bmd->release();
+		return nullptr;
+	}
+	xm->md = bmd;
+	xm->prepared = true;
+	*kva = bytes;
+	*out_nsegs = nsegs;
+	return xm;
+}
+
 extern "C" xg_vm_xmem_t
 xg_vm_x_map_phys(unsigned long long pa, unsigned long long size, int cache, void **kva)
 {
@@ -270,15 +345,18 @@ xg_vm_x_hold_user(unsigned long long uaddr, unsigned int npages, int writable, u
 		md->release();
 		return nullptr;
 	}
-	for (unsigned int i = 0; i < npages; i++) {
+	for (unsigned int i = 0; i < npages; ) {
 		IOByteCount seg = 0;
-
-		pa[i] = md->getPhysicalSegment((IOByteCount)i * PAGE_SIZE, &seg, kIOMemoryMapperNone);
-		if (pa[i] == 0 || (pa[i] & PAGE_MASK) != 0) {
+		addr64_t p = md->getPhysicalSegment((IOByteCount)i * PAGE_SIZE, &seg, kIOMemoryMapperNone);
+		if (p == 0 || (p & PAGE_MASK) != 0 || seg < PAGE_SIZE || (seg & PAGE_MASK) != 0) {
 			md->complete();
 			md->release();
 			return nullptr;
 		}
+		unsigned int run = (seg >> PAGE_SHIFT) > npages - i ? npages - i : (unsigned int)(seg >> PAGE_SHIFT);
+		for (unsigned int j = 0; j < run; j++)
+			pa[i + j] = p + (unsigned long long)j * PAGE_SIZE;
+		i += run;
 	}
 	if ((xm = (xg_vm_xmem_t)IOMallocZero(sizeof(*xm))) == nullptr) {
 		md->complete();

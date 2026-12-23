@@ -21,6 +21,9 @@ typedef struct xg_vm_xmem *xg_vm_xmem_t;
 /* wired, physically contiguous RAM below physmask (its low zero bits give the alignment) */
 xg_vm_xmem_t xg_vm_x_alloc(unsigned long long size, unsigned long long physmask, int cache, void **kva,
     unsigned long long *pa);
+/* wired, non-contiguous RAM (page-aligned size); fills up to max_segs (pa, npages) runs; released by xg_vm_x_release */
+xg_vm_xmem_t xg_vm_x_alloc_nc(unsigned long long size, int cache, void **kva,
+    unsigned long long *seg_pa, unsigned int *seg_npages, unsigned int max_segs, unsigned int *out_nsegs);
 /* kernel mapping of a physical range (device memory or RAM) */
 xg_vm_xmem_t xg_vm_x_map_phys(unsigned long long pa, unsigned long long size, int cache, void **kva);
 /* kernel VA reserved by a pageable buffer mapping, filled later by xg_vm_x_map_at() */
@@ -29,6 +32,16 @@ xg_vm_xmem_t xg_vm_x_reserve(unsigned long long size, void **kva);
 xg_vm_xmem_t xg_vm_x_map_at(xg_vm_xmem_t resv, void *va, const unsigned long long *pa, unsigned int n, int cache);
 /* put the reservation's own backing back over [va, va + size) */
 int xg_vm_x_unmap_at(xg_vm_xmem_t resv, void *va, unsigned long long size);
+/* Fixed 8-page, default-cache shmem backing only. */
+xg_vm_xmem_t xg_shreuse_take(void **kva, unsigned long long *pa);
+int xg_shreuse_put(xg_vm_xmem_t xm, void *kva, unsigned long long pa);
+/* Fixed 256-page (1 MiB), default-cache non-contiguous shmem backing recycle pool. */
+int xg_ncreuse_enabled(void);
+void *xg_ncreuse_meta_alloc(unsigned int nsegs, unsigned long long **pa_out, unsigned int **np_out);
+void xg_ncreuse_meta_free(void *meta, unsigned int nsegs);
+xg_vm_xmem_t xg_ncreuse_take(unsigned int npages, void **kva, void **meta_out,
+    unsigned long long **pa_out, unsigned int **np_out, unsigned int *nsegs_out);
+int xg_ncreuse_put(xg_vm_xmem_t xm, void *kva, void *meta, unsigned int nsegs, unsigned int npages);
 void xg_vm_x_release(xg_vm_xmem_t xm);
 /* wire npages of the calling process from uaddr (page aligned); pa[] gets each page; released by xg_vm_x_release */
 xg_vm_xmem_t xg_vm_x_hold_user(unsigned long long uaddr, unsigned int npages, int writable, unsigned long long *pa);

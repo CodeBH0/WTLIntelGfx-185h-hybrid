@@ -29,8 +29,10 @@ size_t malloc_usable_size(const void *addr);
  * classes up from a context that may sleep.
  */
 #define XG_NW_CLASSES	7		/* 64 .. 4096 bytes including the header */
-#define XG_NW_CAP	512
-#define XG_NW_LOW	128
+#define XG_NW_CAP	4096
+#define XG_NW_LOW	1536
+#define XG_NW_TARGET	3072
+#define XG_NW_BATCH	64
 struct xg_nw_class {
 	volatile u_int	lock;
 	int		count;
@@ -76,28 +78,42 @@ xg_nw_unlock(struct xg_nw_class *k)
 static void
 xg_nw_refill(void *p0, void *p1)
 {
+	void *batch[XG_NW_BATCH];
+
 	for (int c = 0; c < XG_NW_CLASSES; c++) {
 		struct xg_nw_class *k = &xg_nw[c];
+		const size_t sz = xg_nw_size(c);
 
 		for (;;) {
-			void *b;
+			int cur, want, got = 0, i;
 
 			xg_nw_lock(k);
-			if (k->count >= XG_NW_CAP / 2) {
-				xg_nw_unlock(k);
-				break;
-			}
+			cur = k->count;
 			xg_nw_unlock(k);
-			if ((b = IOMalloc(xg_nw_size(c))) == NULL)
+			if (cur >= XG_NW_TARGET)
+				break;
+			want = XG_NW_TARGET - cur;
+			if (want > XG_NW_BATCH)
+				want = XG_NW_BATCH;
+			for (i = 0; i < want; i++) {
+				void *b = IOMalloc(sz);
+				if (b == NULL)
+					break;
+				batch[got++] = b;
+			}
+			if (got == 0)
 				break;
 			xg_nw_lock(k);
-			if (k->count < XG_NW_CAP) {
-				k->items[k->count++] = b;
-				b = NULL;
+			for (i = 0; i < got; i++) {
+				if (k->count < XG_NW_CAP) {
+					k->items[k->count++] = batch[i];
+					batch[i] = NULL;
+				}
 			}
 			xg_nw_unlock(k);
-			if (b != NULL)
-				IOFree(b, xg_nw_size(c));
+			for (i = 0; i < got; i++)
+				if (batch[i] != NULL)
+					IOFree(batch[i], sz);
 		}
 	}
 	atomic_store_rel_int(&xg_nw_pending, 0);

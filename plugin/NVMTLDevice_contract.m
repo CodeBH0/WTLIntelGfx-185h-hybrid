@@ -105,24 +105,43 @@ static void nvbt(const char *tag, int *count, int max);
     memcpy(b->_b.map, a0, a1);
     b->_hostPtr = a0; b->_hostLen = (size_t)a1;
     {
-        mach_vm_address_t raddr = (mach_vm_address_t)(uintptr_t)a0;
-        mach_vm_size_t rsize = 0;
-        natural_t rdepth = 0;
-        vm_region_submap_info_data_64_t rinfo;
-        mach_msg_type_number_t rcnt = VM_REGION_SUBMAP_INFO_COUNT_64;
-        if (mach_vm_region_recurse(mach_task_self(), &raddr, &rsize, &rdepth,
-                                   (vm_region_recurse_info_t)&rinfo, &rcnt) == KERN_SUCCESS) {
-            if (!rinfo.is_submap &&
-                raddr <= (mach_vm_address_t)(uintptr_t)a0 &&
-                (mach_vm_address_t)(uintptr_t)a0 + (mach_vm_size_t)a1 <= raddr + rsize &&
-                (rinfo.max_protection & VM_PROT_WRITE) == 0 &&
-                (rinfo.share_mode == SM_COW || rinfo.share_mode == SM_PRIVATE)) {
-                b->_hostImmutable = 1;
+        mach_vm_address_t cur = (mach_vm_address_t)(uintptr_t)a0;
+        const mach_vm_size_t len = (mach_vm_size_t)a1;
+        if (len <= UINT64_MAX - cur) {
+            const mach_vm_address_t end = cur + len;
+            BOOL allMapped = YES, anyWritable = NO, anyCrossShared = NO;
+            while (cur < end) {
+                mach_vm_address_t raddr = cur;
+                mach_vm_size_t rsize = 0;
+                natural_t rdepth = 0;
+                vm_region_submap_info_data_64_t rinfo;
+                mach_msg_type_number_t rcnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+                kern_return_t kr = KERN_FAILURE;
+                while (rdepth < 16) {
+                    rcnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+                    raddr = cur;
+                    rsize = 0;
+                    kr = mach_vm_region_recurse(mach_task_self(), &raddr, &rsize, &rdepth,
+                                                (vm_region_recurse_info_t)&rinfo, &rcnt);
+                    if (kr != KERN_SUCCESS || raddr > cur || rsize == 0) { allMapped = NO; break; }
+                    if (!rinfo.is_submap) break;
+                    rdepth++;
+                }
+                if (!allMapped || rdepth >= 16) { allMapped = NO; break; }
+                if (rinfo.protection & VM_PROT_WRITE) anyWritable = YES;
+                if (rinfo.share_mode == SM_SHARED || rinfo.share_mode == SM_TRUESHARED) anyCrossShared = YES;
+                const mach_vm_address_t next = (rsize >= end - raddr) ? end : (raddr + rsize);
+                if (next <= cur) { allMapped = NO; break; }
+                cur = next;
+            }
+            if (!allMapped || !anyWritable) {
+                b->_hostReadOnly = 1;
+                if (!allMapped || !anyCrossShared) b->_hostImmutable = 1;
             }
         }
     }
-    { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: COPIED %lu bytes at %p (import alignment %zu, immutable %u) \u2014 resynced at every submission",
-                                          (unsigned long)a1, a0, nvmtl_vk_host_import_align(), (unsigned)b->_hostImmutable); }
+    { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: COPIED %lu bytes at %p (import alignment %zu, immutable %u, ro %u) \u2014 resynced at every submission",
+                                          (unsigned long)a1, a0, nvmtl_vk_host_import_align(), (unsigned)b->_hostImmutable, (unsigned)b->_hostReadOnly); }
     return b;
 }
 - (id)newBufferWithDescriptor:(id)a0 { nvlog("newBufferWithDescriptor: -> nil (not built yet)"); return nil; }

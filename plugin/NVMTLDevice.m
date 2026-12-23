@@ -1622,7 +1622,8 @@ static uint64_t nvmtl_ic_idle_ns(void) {
     static uint64_t v; static dispatch_once_t o;
     dispatch_once(&o, ^{
         const char *pn = getprogname();
-        const uint64_t def_ms = (pn && strcmp(pn, "WindowServer") == 0) ? 30000 : 750;
+        const uint64_t ws_ms = nvmtl_vk_vendor() == 0x8086 ? 15000 : 30000;
+        const uint64_t def_ms = (pn && strcmp(pn, "WindowServer") == 0) ? ws_ms : 750;
         v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_IDLE_MS", def_ms) * 1000000ull;
     });
     return v;
@@ -1642,7 +1643,8 @@ static size_t nvmtl_ic_budget_bytes(void)
     static size_t v; static dispatch_once_t o;
     dispatch_once(&o, ^{
         const char *pn = getprogname();
-        const uint64_t def_mb = (pn && strcmp(pn, "WindowServer") == 0) ? 1024 : 128;
+        const uint64_t ws_mb = nvmtl_vk_vendor() == 0x8086 ? 512 : 1024;
+        const uint64_t def_mb = (pn && strcmp(pn, "WindowServer") == 0) ? ws_mb : 128;
         v = (size_t)(nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_BUDGET_MB", def_mb) << 20);
     });
     return v;
@@ -1663,7 +1665,7 @@ static void nvmtl_ic_destroy_all(nvmtl_ic_gone *gone, int n)
                 if (im.img) nvmtl_vk_image_destroy(&im);
             }
             nvk_buffer b; memcpy(&b, gone[i].payload, sizeof b);
-            nvmtl_vk_buffer_destroy(&b);
+            nvmtl_vk_buffer_destroy_surface(&b, gone[i].surf);
             if (gone[i].surf) CFRelease((CFTypeRef)gone[i].surf);
             if (gone[i].monitor) (void)CFBridgingRelease(gone[i].monitor);
         }
@@ -1681,7 +1683,7 @@ static void nvmtl_ic_destroy_all(nvmtl_ic_gone *gone, int n)
         for (int i = 0; i < n; i++) {
             for (int k = 0; k < batch[i].alias_n && k < NVMTL_IC_MAX_ALIAS; k++)
                 if (batch[i].alias[k].img) nvmtl_vk_image_destroy(&batch[i].alias[k]);
-            nvmtl_vk_buffer_destroy(&batch[i].b);
+            nvmtl_vk_buffer_destroy_surface(&batch[i].b, batch[i].surf);
             if (batch[i].surf) CFRelease((CFTypeRef)batch[i].surf);
             if (batch[i].monitor) (void)CFBridgingRelease(batch[i].monitor);
         }
@@ -1733,7 +1735,7 @@ static __attribute__((noinline)) int nvmtl_ic_insert_miss(IOSurfaceRef surf, uin
     id mon = nvmtl_surface_sync_for_sid(sid, 0);
     CFRetain(surf);
     os_unfair_lock_lock(&g_ic_lock);
-    inserted = nvmtl_ic_insert(&g_ic, sid, need, alloc_size, (void *)surf, (uintptr_t)out->buf, out, sizeof *out, &evicted, &evicted_id);
+    inserted = nvmtl_ic_insert(&g_ic, sid, 0, need, alloc_size, (void *)surf, (uintptr_t)out->buf, out, sizeof *out, &evicted, &evicted_id);
     if (inserted && mon) nvmtl_ic_set_monitor(&g_ic, (uintptr_t)out->buf, (__bridge_retained void *)mon);
     nb = nvmtl_ic_evict_budget(&g_ic, nvmtl_ic_budget_bytes(), budget_gone, 8);
     os_unfair_lock_unlock(&g_ic_lock);
@@ -1752,7 +1754,7 @@ static __attribute__((noinline)) int nvmtl_ic_get_ex(IOSurfaceRef surf, size_t n
     const size_t alloc_size = IOSurfaceGetAllocSize(surf);
     void *mon_raw = NULL;
     os_unfair_lock_lock(&g_ic_lock);
-    const int hit = nvmtl_ic_acquire_ex(&g_ic, sid, need, alloc_size, w, h, vkf, a8, stex, row,
+    const int hit = nvmtl_ic_acquire_ex(&g_ic, sid, 0, need, alloc_size, w, h, vkf, a8, stex, row,
                                         out, sizeof *out, img_out, sizeof *img_out, got_img, seed, tag_ok, &mon_raw);
     if (hit && mon_out && mon_raw) *mon_out = (__bridge id)mon_raw;
     os_unfair_lock_unlock(&g_ic_lock);
@@ -1790,6 +1792,64 @@ static int nvmtl_ic_put_ex(nvk_buffer *b, uint32_t w, uint32_t h, uint32_t vkf, 
 static int nvmtl_ic_put(nvk_buffer *b)
 {
     return nvmtl_ic_put_ex(b, 0, 0, 0, 0, 0, 0, NULL);
+}
+// Intel/AMD host-alias IOSurface import cache: shares pinned userptr BOs and plane-0 alias nvk_images
+// across short-lived CoreAnimation MTLTexture wrappers. CFRetain(surf) pins the process mapping and
+// sid until async destruction closes the userptr BO BEFORE CFRelease(surf).
+static __attribute__((noinline)) int nvmtl_ic_insert_host_miss(IOSurfaceRef surf, uint32_t sid, size_t alloc_size,
+                                                               const nvk_buffer *out)
+{
+    nvmtl_ic_gone evicted = {0}, budget_gone[8]; uintptr_t evicted_id = 0; int nb = 0, inserted = 0;
+    CFRetain(surf);
+    os_unfair_lock_lock(&g_ic_lock);
+    const size_t budget = nvmtl_ic_budget_bytes();
+    if (alloc_size <= budget) {
+        nb = nvmtl_ic_evict_budget(&g_ic, budget - alloc_size, budget_gone, 8);
+        if (g_ic.total_bytes <= budget - alloc_size)
+            inserted = nvmtl_ic_insert(&g_ic, sid, 1, alloc_size, alloc_size, (void *)surf,
+                                       (uintptr_t)out->buf, out, sizeof *out, &evicted, &evicted_id);
+    }
+    os_unfair_lock_unlock(&g_ic_lock);
+    if (!inserted) CFRelease(surf);
+    if (evicted_id) nvmtl_ic_destroy_all(&evicted, 1);
+    if (nb) nvmtl_ic_destroy_all(budget_gone, nb);
+    return inserted;
+}
+static __attribute__((noinline)) int nvmtl_ic_get_host_ex(IOSurfaceRef surf, void *base, size_t alloc_size,
+                                                          uint32_t plane, size_t off, uint32_t w, uint32_t h,
+                                                          uint32_t vkf, int a8, int stex, size_t row,
+                                                          nvk_buffer *out, nvk_image *img_out, int *got_img)
+{
+    *got_img = 0;
+    const uint32_t sid = IOSurfaceGetID(surf);
+    if (!sid || !alloc_size || !nvmtl_ic_on() || alloc_size > nvmtl_ic_max_bytes())
+        return nvmtl_vk_surface_host_import(base, alloc_size, out);
+    int tag_ok = 0;
+    const int want_alias = (plane == 0 && off == 0);
+    os_unfair_lock_lock(&g_ic_lock);
+    const int hit = nvmtl_ic_acquire_ex(&g_ic, sid, 1, alloc_size, alloc_size, w, h, vkf, a8, stex, row,
+                                        out, sizeof *out, want_alias ? img_out : NULL, want_alias ? sizeof *img_out : 0,
+                                        got_img, 0, &tag_ok, NULL);
+    os_unfair_lock_unlock(&g_ic_lock);
+    if (hit) {
+        if (out->map == base) {
+            if (*got_img) { img_out->hz_ut = 0; img_out->hz_surf_id = 0; }
+            const uint64_t h2 = atomic_fetch_add(&gProbeIcHit2, 1) + 1;
+            if (!(h2 & (h2 - 1)))
+                nvlog("host-ic: %llu hits, %llu misses (last sid %u %ux%u alias=%d)",
+                      (unsigned long long)h2, (unsigned long long)atomic_load(&gProbeIcMiss2), sid, w, h, *got_img);
+            return 0;
+        }
+        // Mapping address shifted unexpectedly: drop this lease safely and re-import fresh.
+        nvk_image *drop_img = *got_img ? img_out : NULL;
+        *got_img = 0;
+        if (!nvmtl_ic_put_ex(out, w, h, vkf, a8, stex, row, drop_img))
+            nvmtl_vk_buffer_destroy_surface(out, surf);
+    }
+    if (nvmtl_vk_surface_host_import(base, alloc_size, out)) return -1;
+    atomic_fetch_add(&gProbeIcMiss2, 1);
+    (void)nvmtl_ic_insert_host_miss(surf, sid, alloc_size, out);
+    return 0;
 }
 extern _Atomic uint64_t gProbeImports, gProbeIcHits;
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
@@ -1829,7 +1889,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                               w, h, row, current ? ", already current (no upload)" : "", nv, atomic_load_explicit(&g_surf_private, memory_order_relaxed));
                     return 0;
                 }
-                if (!nvmtl_ic_put(&vb)) nvmtl_vk_buffer_destroy(&vb);
+                if (!nvmtl_ic_put(&vb)) nvmtl_vk_buffer_destroy_surface(&vb, surf);
             }
         }
     }
@@ -1843,17 +1903,22 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
             const uintptr_t base = (uintptr_t)IOSurfaceGetBaseAddress(surf);
             const uintptr_t pbase = multi ? (uintptr_t)IOSurfaceGetBaseAddressOfPlane(surf, pi) : base;
             const size_t off = pbase >= base ? (size_t)(pbase - base) : (size_t)-1;
-            if (off != (size_t)-1 && (size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % 32 == 0
-                && !nvmtl_vk_surface_host_import((void *)base, IOSurfaceGetAllocSize(surf), &t->_hostPages)) {
-                if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &t->_hostPages, off, row, &t->_i)) {
-                    t->_hostImg = YES; t->_surfSeed = IOSurfaceGetSeed(surf); t->_surfSynced = YES;
+            const size_t alloc_sz = IOSurfaceGetAllocSize(surf);
+            int got_img = 0;
+            if (base && off < alloc_sz && row && h && h <= (alloc_sz - off) / row &&
+                (size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % 32 == 0
+                && !nvmtl_ic_get_host_ex(surf, (void *)base, alloc_sz, pi, off, w, h, vkf, a8, stex, row,
+                                         &t->_hostPages, &t->_i, &got_img)) {
+                if (got_img || !nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &t->_hostPages, off, row, &t->_i)) {
+                    t->_hostImg = YES; t->_icA8 = a8; t->_icStex = stex; t->_icRow = row;
+                    t->_surfSeed = IOSurfaceGetSeed(surf); t->_surfSynced = YES;
                     static _Atomic unsigned hn;
                     if (atomic_fetch_add_explicit(&hn, 1, memory_order_relaxed) < 8)
-                        nvlog("surface %u %ux%u plane %u at +%zu pitch %zu -> linear host-alias (zero-copy)",
-                              (unsigned)IOSurfaceGetID(surf), w, h, pi, off, row);
+                        nvlog("surface %u %ux%u plane %u at +%zu pitch %zu -> linear host-alias (zero-copy, ic=%d)",
+                              (unsigned)IOSurfaceGetID(surf), w, h, pi, off, row, got_img);
                     return 0;
                 }
-                nvmtl_vk_buffer_destroy(&t->_hostPages);
+                if (!nvmtl_ic_put(&t->_hostPages)) nvmtl_vk_buffer_destroy_surface(&t->_hostPages, surf);
             }
         }
     }

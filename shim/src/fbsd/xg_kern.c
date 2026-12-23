@@ -32,11 +32,41 @@ static unsigned long long xg_boot_abs;
 #define XG_TD_CRIT(td)	(*(xg_lck_spin_t **)((char *)(td) + sizeof(struct thread)))
 static xg_lck_grp_t *xg_lck_grp;
 
-/* thread shadows: open addressing on the XNU thread pointer, entries are never removed (see xg_thread_reap) */
-#define XG_TD_SLOTS 4096
+/* thread shadows: open addressing on the XNU thread pointer, entries are never removed (see xg_thread_reap).
+ * 32768-slot table + 64-byte-padded lock-free per-CPU slot-index cache turns O(probe) into O(1) L1 hit;
+ * safe across CPU migration and interrupts because published xg_td[s].(key,td) pairs are immutable. */
+#define XG_TD_SLOTS 32768u
+#define XG_TD_MASK  (XG_TD_SLOTS - 1u)
 static struct { void *key; struct thread *td; } xg_td[XG_TD_SLOTS];
+static struct {
+	volatile u_int slot;
+	u_int pad0;
+	unsigned long pcpu_hits;
+	unsigned long slow_hits;
+	char pad[64 - 8 - 16];
+} __aligned(64) xg_td_pcpu[XG_MAXCPU];
 static volatile u_int xg_td_lock;
+static volatile u_int xg_td_used;
 static lwpid_t xg_next_tid = 100000;
+
+void
+xg_td_stats_get(unsigned int *used, unsigned int *cap, unsigned long *pcpu_hits, unsigned long *slow_hits)
+{
+	unsigned long ph = 0, sh = 0;
+
+	for (int c = 0; c < XG_MAXCPU; c++) {
+		ph += xg_td_pcpu[c].pcpu_hits;
+		sh += xg_td_pcpu[c].slow_hits;
+	}
+	if (used != NULL)
+		*used = atomic_load_int(&xg_td_used);
+	if (cap != NULL)
+		*cap = XG_TD_SLOTS;
+	if (pcpu_hits != NULL)
+		*pcpu_hits = ph;
+	if (slow_hits != NULL)
+		*slow_hits = sh;
+}
 
 static void
 xg_spin_lock(volatile u_int *l)
@@ -65,16 +95,31 @@ struct thread *
 xg_curthread(void)
 {
 	void *k = current_thread();
-	u_int h = (u_int)(((uintptr_t)k >> 4) * 2654435761u) % XG_TD_SLOTS;
+	int cpu = cpu_number();
+	u_int h;
 	struct thread *td;
 	int en;
 
+	if ((u_int)cpu < XG_MAXCPU) {
+		u_int cs = atomic_load_int(&xg_td_pcpu[cpu].slot);
+		if (cs < XG_TD_SLOTS &&
+		    (void *)atomic_load_acq_ptr((volatile uintptr_t *)&xg_td[cs].key) == k) {
+			xg_td_pcpu[cpu].pcpu_hits++;
+			return (xg_td[cs].td);
+		}
+	}
+	h = (u_int)((((uintptr_t)k >> 4) ^ ((uintptr_t)k >> 18)) * 2654435761u) & XG_TD_MASK;
 	/* lock-free lookup: slots are only ever filled, never cleared */
 	for (u_int i = 0; i < XG_TD_SLOTS; i++) {
-		u_int s = (h + i) % XG_TD_SLOTS;
-		void *sk = atomic_load_acq_ptr((volatile uintptr_t *)&xg_td[s].key) ? xg_td[s].key : NULL;
-		if (sk == k)
+		u_int s = (h + i) & XG_TD_MASK;
+		void *sk = (void *)atomic_load_acq_ptr((volatile uintptr_t *)&xg_td[s].key);
+		if (sk == k) {
+			if ((u_int)cpu < XG_MAXCPU) {
+				atomic_store_int(&xg_td_pcpu[cpu].slot, s);
+				xg_td_pcpu[cpu].slow_hits++;
+			}
 			return (xg_td[s].td);
+		}
 		if (sk == NULL)
 			break;
 	}
@@ -95,16 +140,20 @@ xg_curthread(void)
 	en = ml_set_interrupts_enabled(0);
 	xg_irqoff_mark(4, __builtin_return_address(0));
 	xg_spin_lock(&xg_td_lock);
+	u_int win = XG_TD_SLOTS;
 	for (u_int i = 0; i < XG_TD_SLOTS; i++) {
-		u_int s = (h + i) % XG_TD_SLOTS;
+		u_int s = (h + i) & XG_TD_MASK;
 		if (xg_td[s].key == k) {	/* raced with ourselves through an interrupt: keep the first */
 			IOFree(td, sizeof(*td) + sizeof(xg_lck_spin_t *));	/* its lck_spin is leaked: rare race */
 			td = xg_td[s].td;
+			win = s;
 			break;
 		}
 		if (xg_td[s].key == NULL) {
 			xg_td[s].td = td;
 			atomic_store_rel_ptr((volatile uintptr_t *)&xg_td[s].key, (uintptr_t)k);
+			atomic_add_int(&xg_td_used, 1);
+			win = s;
 			break;
 		}
 		if (i == XG_TD_SLOTS - 1)
@@ -113,6 +162,8 @@ xg_curthread(void)
 	xg_spin_unlock(&xg_td_lock);
 	xg_irqoff_clear();
 	ml_set_interrupts_enabled(en);
+	if (win < XG_TD_SLOTS && (u_int)cpu < XG_MAXCPU)
+		atomic_store_int(&xg_td_pcpu[cpu].slot, win);
 	xg_sched_td_register(td);	/* tid lookup (tdfind) and proc0's thread list */
 	return (td);
 }
@@ -133,15 +184,14 @@ xg_dpcpu_block(const void *tmpl, unsigned long size)
 	void *blk = NULL;
 	int i;
 
-	xg_spin_lock(&xg_dpcpu_lock);
-	for (i = 0; i < XG_DPCPU_MAX && xg_dpcpu[i].tmpl != NULL; i++)
-		if (xg_dpcpu[i].tmpl == tmpl) {
-			blk = xg_dpcpu[i].blk;
+	/* lock-free fast path: entries are append-only, published with release on tmpl */
+	for (i = 0; i < XG_DPCPU_MAX; i++) {
+		const void *t = (const void *)atomic_load_acq_ptr((volatile uintptr_t *)&xg_dpcpu[i].tmpl);
+		if (t == tmpl)
+			return (xg_dpcpu[i].blk);
+		if (t == NULL)
 			break;
-		}
-	xg_spin_unlock(&xg_dpcpu_lock);
-	if (blk != NULL)
-		return (blk);
+	}
 	blk = IOMallocZero(size * XG_MAXCPU);
 	if (blk == NULL)
 		panic("xegfx: no memory for per-CPU data");
@@ -158,7 +208,7 @@ xg_dpcpu_block(const void *tmpl, unsigned long size)
 		blk = xg_dpcpu[i].blk;
 	} else {
 		xg_dpcpu[i].blk = blk;
-		xg_dpcpu[i].tmpl = tmpl;
+		atomic_store_rel_ptr((volatile uintptr_t *)&xg_dpcpu[i].tmpl, (uintptr_t)tmpl);
 	}
 	xg_spin_unlock(&xg_dpcpu_lock);
 	return (blk);

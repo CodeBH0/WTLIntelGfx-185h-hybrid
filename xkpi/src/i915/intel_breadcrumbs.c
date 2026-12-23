@@ -15,6 +15,10 @@
 #include "gt/intel_engine_pm.h"
 #include "gt/intel_gt_pm.h"
 #include "gt/intel_gt_requests.h"
+#include "gt/intel_rps.h"
+
+extern int xg_slpc_waitboost;
+extern void xg_i915_slpc_touch(struct intel_gt *gt, struct i915_request *rq);
 
 static bool irq_enable(struct intel_breadcrumbs *b)
 {
@@ -418,6 +422,10 @@ bool i915_request_enable_breadcrumb(struct i915_request *rq)
 	/* Serialises with i915_request_retire() using rq->lock */
 	if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &rq->fence.flags))
 		return true;
+
+	/* ANV waits via drm_syncobj_wait (not i915_gem_wait), so wire waitboost here when signaling is armed */
+	if (xg_slpc_waitboost)
+		xg_i915_slpc_touch(READ_ONCE(rq->engine)->gt, rq);
 
 	/*
 	 * Peek at i915_request_submit()/i915_request_unsubmit() status.

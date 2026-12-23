@@ -29,7 +29,7 @@ typedef struct {
 } nvmtl_ic_gone;
 
 typedef struct {
-    uint32_t sid; size_t need, alloc_size;
+    uint32_t sid; int host; size_t need, alloc_size;
     void *surf;                         /* retained IOSurfaceRef; prevents kernel sid reuse while cached */
     void *monitor;                      /* retained NSObject* sync monitor for (sid, 0) */
     uint32_t vram_tag_seed;
@@ -111,14 +111,14 @@ static inline int nvmtl_ic_acquire(nvmtl_ic *c, uint32_t sid, size_t need, size_
     for (uint16_t tag = c->sid_head[nvmtl_ic_sid_bucket(sid)]; tag; tag = c->sid_next[tag - 1]) {
         nvmtl_ic_slot *e = &c->s[tag - 1];
         if (!e->id || e->sid != sid || e->stale) continue;
-        if (e->alloc_size != alloc_size || e->need < need) continue;
+        if (e->host || e->alloc_size != alloc_size || e->need < need) continue;
         e->refs++; memcpy(payload, e->payload, n < NVMTL_IC_PAYLOAD ? n : NVMTL_IC_PAYLOAD);
         return 1;
     }
     return 0;
 }
 
-static inline int nvmtl_ic_acquire_ex(nvmtl_ic *c, uint32_t sid, size_t need, size_t alloc_size,
+static inline int nvmtl_ic_acquire_ex(nvmtl_ic *c, uint32_t sid, int host, size_t need, size_t alloc_size,
                                       uint32_t w, uint32_t h, uint32_t vkf, int a8, int stex, size_t row,
                                       void *payload, size_t n, void *img_out, size_t img_n, int *got_img,
                                       uint32_t seed, int *tag_ok, void **mon_out)
@@ -127,7 +127,7 @@ static inline int nvmtl_ic_acquire_ex(nvmtl_ic *c, uint32_t sid, size_t need, si
     for (uint16_t tag = c->sid_head[nvmtl_ic_sid_bucket(sid)]; tag; tag = c->sid_next[tag - 1]) {
         nvmtl_ic_slot *e = &c->s[tag - 1];
         if (!e->id || e->sid != sid || e->stale) continue;
-        if (e->alloc_size != alloc_size || e->need < need) continue;
+        if (e->host != host || e->alloc_size != alloc_size || e->need < need) continue;
         e->refs++;
         memcpy(payload, e->payload, n < NVMTL_IC_PAYLOAD ? n : NVMTL_IC_PAYLOAD);
         if (e->vram_tag_valid && e->vram_tag_seed == seed) *tag_ok = (e->vram_tag_valid == 1) ? 1 : -1;
@@ -159,7 +159,7 @@ static inline void nvmtl_ic_set_tag(nvmtl_ic *c, uint32_t sid, uint32_t seed, in
     }
 }
 
-static inline int nvmtl_ic_insert(nvmtl_ic *c, uint32_t sid, size_t need, size_t alloc_size, void *surf, uintptr_t id,
+static inline int nvmtl_ic_insert(nvmtl_ic *c, uint32_t sid, int host, size_t need, size_t alloc_size, void *surf, uintptr_t id,
                                   const void *payload, size_t n, nvmtl_ic_gone *evicted, uintptr_t *evicted_id)
 {
     int slot = -1; *evicted_id = 0; memset(evicted, 0, sizeof *evicted);
@@ -181,7 +181,7 @@ static inline int nvmtl_ic_insert(nvmtl_ic *c, uint32_t sid, size_t need, size_t
     }
     nvmtl_ic_slot *e = &c->s[slot];
     memset(e, 0, sizeof *e);
-    e->sid = sid; e->need = need; e->alloc_size = alloc_size; e->surf = surf; e->id = id; e->refs = 1;
+    e->sid = sid; e->host = host; e->need = need; e->alloc_size = alloc_size; e->surf = surf; e->id = id; e->refs = 1;
     memcpy(e->payload, payload, n < NVMTL_IC_PAYLOAD ? n : NVMTL_IC_PAYLOAD);
     c->total_bytes += need;
     nvmtl_ic_link(c, slot);

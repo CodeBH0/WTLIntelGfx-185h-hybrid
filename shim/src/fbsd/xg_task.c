@@ -74,6 +74,31 @@ taskqueue_thread_enqueue(void *context)
 
 struct xg_tq_arg { struct taskqueue *tq; int slot; };
 
+static struct task *
+xg_tq_pop_runnable(struct taskqueue *tq)
+{
+	struct task *t, *prev = NULL;
+
+	STAILQ_FOREACH(t, &tq->tq_queue, ta_link) {
+		int running = 0;
+		for (int i = 0; i < tq->tq_nthreads; i++) {
+			if (tq->tq_running[i] == t) {
+				running = 1;
+				break;
+			}
+		}
+		if (!running) {
+			if (prev == NULL)
+				STAILQ_REMOVE_HEAD(&tq->tq_queue, ta_link);
+			else
+				STAILQ_REMOVE_AFTER(&tq->tq_queue, prev, ta_link);
+			return (t);
+		}
+		prev = t;
+	}
+	return (NULL);
+}
+
 static void
 xg_tq_worker(void *arg, int wr)
 {
@@ -87,12 +112,10 @@ xg_tq_worker(void *arg, int wr)
 	tq->tq_td[a.slot] = curthread;
 	tq->tq_alive++;
 	for (;;) {
-		while (STAILQ_EMPTY(&tq->tq_queue) && !tq->tq_exit)
+		while ((t = xg_tq_pop_runnable(tq)) == NULL && !tq->tq_exit)
 			cv_wait(&tq->tq_cv, &tq->tq_mutex);
-		if (tq->tq_exit)
+		if (t == NULL && tq->tq_exit)
 			break;
-		t = STAILQ_FIRST(&tq->tq_queue);
-		STAILQ_REMOVE_HEAD(&tq->tq_queue, ta_link);
 		pending = t->ta_pending;
 		t->ta_pending = 0;
 		tq->tq_running[a.slot] = t;
@@ -100,6 +123,8 @@ xg_tq_worker(void *arg, int wr)
 		t->ta_func(t->ta_context, pending);
 		mtx_lock(&tq->tq_mutex);
 		tq->tq_running[a.slot] = NULL;
+		if (!STAILQ_EMPTY(&tq->tq_queue))
+			cv_broadcast(&tq->tq_cv);
 		cv_broadcast(&tq->tq_idle);
 	}
 	tq->tq_td[a.slot] = NULL;
@@ -114,6 +139,11 @@ taskqueue_start_threads(struct taskqueue **tqp, int count, int pri, const char *
 {
 	struct taskqueue *tq = *tqp;
 	xg_thread_t th;
+
+	/* FreeBSD linuxkpi shares linuxkpi_irq_wq between GPU fence irq_work and sleeping RCU cleaners;
+	 * give it 4 workers (with per-task non-reentrancy above) so RCU waits never HOL-block fence signals. */
+	if (tq->tq_name != NULL && strcmp(tq->tq_name, "linuxkpi_irq_wq") == 0 && count < 4)
+		count = 4;
 
 	for (int i = 0; i < count && tq->tq_nthreads < XG_TQ_THREADS; i++) {
 		struct xg_tq_arg *a = malloc(sizeof(*a), M_XGTQ, M_WAITOK);

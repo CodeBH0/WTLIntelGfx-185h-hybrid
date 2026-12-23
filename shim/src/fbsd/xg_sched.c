@@ -705,7 +705,7 @@ xg_ck_wait_cb(ck_epoch_wait_cb_t *cb, struct ck_epoch *global, struct ck_epoch_r
 	if (held && xg_tdlock_unlocks == gen) {
 		xg_rcu_yields++;
 		thread_unlock(td);
-		pause("rcuw", 1);
+		pause_sbt("rcuw", SBT_1US * 100, 0, 0);
 		thread_lock(td);
 	}
 }

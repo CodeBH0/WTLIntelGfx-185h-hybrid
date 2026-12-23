@@ -34,6 +34,97 @@
 #include "i915_reg.h"
 #include "i915_irq.h"
 #include "i915_trace.h"
+#include "xg_fd.h"
+#include "xg_i915.h"
+#include "xg_xnu.h"
+
+int xg_guc_trace_on;
+int xg_ws_high_pid;
+long long xg_ws_high_hits;
+
+static unsigned long long xg_guc_serial;
+static struct xg_guc_slot {
+	int busy;
+	struct xg_guc_event event;
+} xg_guc_slots[XG_GUC_TRACE_CAPACITY];
+
+unsigned long long xg_guc_trace_end(void)
+{
+	return __atomic_load_n(&xg_guc_serial, __ATOMIC_RELAXED);
+}
+
+int xg_guc_trace_read(unsigned long long serial, struct xg_guc_event *event)
+{
+	struct xg_guc_slot *slot = &xg_guc_slots[serial % XG_GUC_TRACE_CAPACITY];
+	int expected = 0;
+	int found;
+
+	if (!__atomic_compare_exchange_n(&slot->busy, &expected, 1, false,
+					 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+		return 0;
+	found = slot->event.serial == serial;
+	if (found)
+		*event = slot->event;
+	__atomic_store_n(&slot->busy, 0, __ATOMIC_RELEASE);
+	return found;
+}
+
+static void xg_guc_record(struct i915_request *rq, enum xg_guc_point point,
+			  unsigned long long abs, int pid, int priority)
+{
+	unsigned long long serial, ns;
+	struct xg_guc_slot *slot;
+	int expected = 0;
+
+	absolutetime_to_nanoseconds(abs, &ns);
+	serial = __atomic_add_fetch(&xg_guc_serial, 1, __ATOMIC_RELAXED);
+	slot = &xg_guc_slots[serial % XG_GUC_TRACE_CAPACITY];
+	if (!__atomic_compare_exchange_n(&slot->busy, &expected, 1, false,
+					 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+		return;
+	if (slot->event.serial < serial) {
+		slot->event = (struct xg_guc_event) {
+			.serial = serial, .ns = ns, .context = rq->fence.context,
+			.seqno = rq->fence.seqno, .point = point, .pid = pid,
+			.priority = priority, .guc_priority = rq->guc_prio,
+		};
+	}
+	__atomic_store_n(&slot->busy, 0, __ATOMIC_RELEASE);
+}
+
+static void xg_guc_mark(struct i915_request *rq, enum xg_guc_point point)
+{
+	if (unlikely(READ_ONCE(xg_guc_trace_on)) &&
+	    i915_request_has_initial_breadcrumb(rq))
+		xg_guc_record(rq, point, mach_absolute_time(), 0, rq->sched.attr.priority);
+}
+
+/* Called before the first submit-fence commit. The root-controlled PID names
+ * the current WindowServer during the experiment. Use i915's dependency
+ * propagation and GuC request accounting to apply the ordinary HIGH band.
+ */
+static void xg_guc_schedule(struct i915_request *rq, const struct i915_sched_attr *attr)
+{
+	struct i915_sched_attr raised;
+	int pid, target = READ_ONCE(xg_ws_high_pid);
+	bool trace = READ_ONCE(xg_guc_trace_on);
+
+	if (unlikely(target > 0 || trace) &&
+	    READ_ONCE(rq->sched.attr.priority) == I915_PRIORITY_INVALID &&
+	    i915_request_has_initial_breadcrumb(rq) && !ml_at_interrupt_context()) {
+		pid = xg_fd_xnu_pid();
+		if (target > 0 && pid == target && rq->engine->class == RENDER_CLASS &&
+		    attr->priority == I915_PRIORITY_NORMAL) {
+			raised = *attr;
+			raised.priority = 512;
+			attr = &raised;
+			__atomic_add_fetch(&xg_ws_high_hits, 1, __ATOMIC_RELAXED);
+		}
+		if (trace)
+			xg_guc_record(rq, XG_GUC_QUEUED, mach_absolute_time(), pid, attr->priority);
+	}
+	i915_schedule(rq, attr);
+}
 
 /**
  * DOC: GuC-based command submission
@@ -696,6 +787,7 @@ static int try_context_registration(struct intel_context *ce, bool loop);
 static int __guc_add_request(struct intel_guc *guc, struct i915_request *rq)
 {
 	int err = 0;
+	unsigned long long send_time = 0;
 	struct intel_context *ce = request_to_scheduling_context(rq);
 	u32 action[3];
 	int len = 0;
@@ -747,6 +839,9 @@ static int __guc_add_request(struct intel_guc *guc, struct i915_request *rq)
 		action[len++] = ce->guc_id.id;
 	}
 
+	if (unlikely(READ_ONCE(xg_guc_trace_on)) &&
+	    i915_request_has_initial_breadcrumb(rq))
+		send_time = mach_absolute_time();
 	err = intel_guc_send_nb(guc, action, len, g2h_len_dw);
 	if (!enabled && !err) {
 		trace_intel_context_sched_enable(ce);
@@ -768,8 +863,11 @@ static int __guc_add_request(struct intel_guc *guc, struct i915_request *rq)
 		clr_context_pending_enable(ce);
 		intel_context_put(ce);
 	}
-	if (likely(!err))
+	if (likely(!err)) {
 		trace_i915_request_guc_submit(rq);
+		if (send_time)
+			xg_guc_record(rq, XG_GUC_SENT, send_time, 0, rq->sched.attr.priority);
+	}
 
 out:
 	spin_unlock(&ce->guc_state.lock);
@@ -790,6 +888,7 @@ static int guc_add_request(struct intel_guc *guc, struct i915_request *rq)
 
 static inline void guc_set_lrc_tail(struct i915_request *rq)
 {
+	xg_guc_mark(rq, XG_GUC_TAIL);
 	rq->context->lrc_reg_state[CTX_RING_TAIL] =
 		intel_ring_set_tail(rq->ring, rq->tail);
 }
@@ -2255,6 +2354,7 @@ static void guc_submit_request(struct i915_request *rq)
 	unsigned long flags;
 
 	/* Will be called from irq-context when using foreign fences. */
+	xg_guc_mark(rq, XG_GUC_READY);
 	spin_lock_irqsave(&sched_engine->lock, flags);
 
 	if (need_tasklet(guc, rq))
@@ -4549,7 +4649,7 @@ static void guc_default_vfuncs(struct intel_engine_cs *engine)
 	engine->add_active_request = add_to_context;
 	engine->remove_active_request = remove_from_context;
 
-	engine->sched_engine->schedule = i915_schedule;
+	engine->sched_engine->schedule = xg_guc_schedule;
 
 	engine->reset.prepare = guc_engine_reset_prepare;
 	engine->reset.rewind = guc_rewind_nop;
@@ -4646,7 +4746,7 @@ int intel_guc_submission_setup(struct intel_engine_cs *engine)
 		if (!guc->sched_engine)
 			return -ENOMEM;
 
-		guc->sched_engine->schedule = i915_schedule;
+		guc->sched_engine->schedule = xg_guc_schedule;
 		guc->sched_engine->disabled = guc_sched_engine_disabled;
 		guc->sched_engine->private_data = guc;
 		guc->sched_engine->destroy = guc_sched_engine_destroy;

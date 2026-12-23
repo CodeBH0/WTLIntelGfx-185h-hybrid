@@ -50,6 +50,41 @@ void xg_i915_map_init(void);
 int xg_i915_store(struct xg_i915_store *sd, int timeout_ms);
 /* keep i915 off the GGTT range the boot surface scans out of (Hybrid, display disabled); 0 or a negative errno */
 int xg_i915_reserve_bootfb(unsigned long long offset, unsigned long long size);
+/* GuC SLPC frequency diagnostics and live tuning */
+extern int xg_slpc_waitboost;
+extern int xg_slpc_hold_ms;
+int xg_i915_slpc_set_ignore_eff(int on);
+int xg_i915_slpc_get_ignore_eff(void);
+int xg_i915_slpc_set_min_mhz(int mhz);
+int xg_i915_slpc_get_min_mhz(void);
+void xg_i915_gt_freq_diag(char *buf, unsigned long len);
+
+/* GuC trace uses CLOCK_UPTIME_RAW nanoseconds and the request fence identity. */
+enum xg_guc_point {
+	XG_GUC_QUEUED = 1,
+	XG_GUC_READY,
+	XG_GUC_TAIL,
+	XG_GUC_SENT,
+};
+
+#define XG_GUC_TRACE_CAPACITY 4096
+
+struct xg_guc_event {
+	unsigned long long serial;
+	unsigned long long ns;
+	unsigned long long context;
+	unsigned long long seqno;
+	int point;
+	int pid;
+	int priority;
+	int guc_priority;
+};
+
+extern int xg_guc_trace_on;
+extern int xg_ws_high_pid;
+extern long long xg_ws_high_hits;
+unsigned long long xg_guc_trace_end(void);
+int xg_guc_trace_read(unsigned long long serial, struct xg_guc_event *event);
 
 #ifdef __cplusplus
 }

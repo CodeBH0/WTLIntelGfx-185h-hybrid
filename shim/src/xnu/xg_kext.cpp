@@ -172,11 +172,17 @@ XeGfxResident::probe(IOService *provider, SInt32 *score)
 	return IOService::probe(provider, score);
 }
 
+static const OSSymbol *gSymDrmIoctl, *gSymDrmOpen, *gSymDrmClose, *gSymTrace;
+
 bool
 XeGfxResident::start(IOService *provider)
 {
 	if (!IOService::start(provider))
 		return false;
+	if (!gSymDrmIoctl) gSymDrmIoctl = OSSymbol::withCStringNoCopy("xgDrmIoctl");
+	if (!gSymDrmOpen)  gSymDrmOpen  = OSSymbol::withCStringNoCopy("xgDrmOpen");
+	if (!gSymDrmClose) gSymDrmClose = OSSymbol::withCStringNoCopy("xgDrmClose");
+	if (!gSymTrace)    gSymTrace    = OSSymbol::withCStringNoCopy("xgTrace");
 	gResident = this;
 	registerService();
 	if (OSDynamicCast(IOPCIDevice, provider) != nullptr && xg_auto_boot_enabled()) {
@@ -191,20 +197,20 @@ XeGfxResident::start(IOService *provider)
 IOReturn
 XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
-	if (name && name->isEqualTo("xgDrmIoctl") && p4) {
+	if (name && p4 && (name == gSymDrmIoctl || name->isEqualTo("xgDrmIoctl"))) {
 		*(int *)p4 = xg_fd_remote_ioctl((int)(uintptr_t)p1, (unsigned long)p2, (unsigned long long)(uintptr_t)p3);
 		return kIOReturnSuccess;
 	}
-	if (name && name->isEqualTo("xgDrmOpen") && p2 && p4) {
+	if (name && p2 && p4 && (name == gSymDrmOpen || name->isEqualTo("xgDrmOpen"))) {
 		*(int *)p4 = xg_fd_remote_open((int)(uintptr_t)p1, (int *)p2);
 		return kIOReturnSuccess;
 	}
-	if (name && name->isEqualTo("xgDrmClose") && p4) {
+	if (name && p4 && (name == gSymDrmClose || name->isEqualTo("xgDrmClose"))) {
 		*(int *)p4 = xg_fd_remote_close((int)(uintptr_t)p1, (int)(intptr_t)p2);
 		return kIOReturnSuccess;
 	}
 	/* "xgTrace" (const char *line): XeGfxAccel's state, stored with the console trace (thread context only) */
-	if (name && name->isEqualTo("xgTrace") && p1 && gLogLock) {
+	if (name && p1 && gLogLock && (name == gSymTrace || name->isEqualTo("xgTrace"))) {
 		IOInterruptState is = IOSimpleLockLockDisableInterrupt(gLogLock);
 		strlcpy(gAccel, (const char *)p1, sizeof(gAccel));
 		gAccelSeq++;
@@ -417,6 +423,9 @@ xg_gt_check(void)
 		rc = -62;	/* 10 is INTEL_UC_FIRMWARE_RUNNING */
 	/* xegfx.gtawake=1|2: zep245's whole-Mac freezes stopped only with forcewake held on all domains (I-116) */
 	int awake = rc != 1 ? 0 : xg_i915_gtawake(xg_env_has("xegfx.gtawake=2") ? 2 : xg_env_has("xegfx.gtawake=1") ? 1 : 0);
+	/* Ignore RPe efficient-freq clamp by default so GuC SLPC ramps aggressively on short UI bursts */
+	if (rc == 1 && !xg_env_has("xegfx.slpc_eff=1"))
+		(void)xg_i915_slpc_set_ignore_eff(1);
 	if (d) {
 		xg_put(d, "gts", st.gts, 8);
 		xg_put(d, "wedged", st.wedged, 8);
@@ -834,12 +843,320 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_L
 SYSCTL_STRING(_debug, OID_AUTO, xegfx_env, CTLFLAG_RW | CTLFLAG_LOCKED, xg_env, sizeof(xg_env),
     "tunables for the stages, name=value pairs");
 
+static int
+xegfx_gt_freq_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char b[192];
+
+	xg_i915_gt_freq_diag(b, sizeof(b));
+	return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+static int
+xegfx_slpc_ignore_eff_sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+	int v = xg_i915_slpc_get_ignore_eff();
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || req->newptr == USER_ADDR_NULL)
+		return err;
+	return xg_i915_slpc_set_ignore_eff(v ? 1 : 0) == 0 ? 0 : EIO;
+}
+static int
+xegfx_slpc_min_mhz_sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+	int v = xg_i915_slpc_get_min_mhz();
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || req->newptr == USER_ADDR_NULL)
+		return err;
+	return xg_i915_slpc_set_min_mhz(v) == 0 ? 0 : EIO;
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_freq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_gt_freq_sysctl, "A", "XeGfx GT actual frequency and GuC SLPC state");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_slpc_waitboost, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_slpc_waitboost, 0,
+    "1 = trigger GuC SLPC waitboost when Vulkan/ANV syncobj waits enable request breadcrumbs");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_slpc_hold_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_slpc_hold_ms, 0,
+    "SLPC waitboost hysteresis hold duration in ms (0 = per-request boost/unboost)");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_slpc_ignore_eff, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_slpc_ignore_eff_sysctl, "I", "1 = tell GuC SLPC to ignore RPe efficient frequency clamp");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_slpc_min_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_slpc_min_mhz_sysctl, "I", "GuC SLPC minimum GT frequency softlimit in MHz (0 = RPn)");
+
+static int
+xegfx_guc_events_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	if (!xg_fd_xnu_issuser())
+		return EPERM;
+	const auto end = xg_guc_trace_end();
+	const auto first = end >= XG_GUC_TRACE_CAPACITY ? end - XG_GUC_TRACE_CAPACITY + 1 : 1;
+	for (auto serial = first; serial <= end; serial++) {
+		struct xg_guc_event event;
+		if (xg_guc_trace_read(serial, &event)) {
+			int err = SYSCTL_OUT(req, &event, sizeof(event));
+			if (err)
+				return err;
+		}
+	}
+	return 0;
+}
+SYSCTL_INT(_debug, OID_AUTO, xegfx_guc_trace_on, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_guc_trace_on, 0,
+    "Record i915 queue, GuC ready, LRC tail and CT send timestamps");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_guc_events, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_guc_events_sysctl, "S,xg_guc_event", "Recent GuC dispatch events");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_ws_high_pid, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_ws_high_pid, 0,
+    "WindowServer PID whose new render requests use the GuC HIGH band (0 disables)");
+static int
+xegfx_ws_high_hits_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	auto hits = __atomic_load_n(&xg_ws_high_hits, __ATOMIC_RELAXED);
+	return SYSCTL_OUT(req, &hits, sizeof(hits));
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_ws_high_hits, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_ws_high_hits_sysctl, "Q",
+    "Count of WindowServer render requests promoted at queue time");
+
+extern "C" {
+    extern int xg_shmem_batch;
+    extern volatile unsigned long xg_shmem_runs, xg_shmem_pages, xg_shmem_fallback;
+    extern int xg_shmem_nc_pages;
+    extern volatile unsigned long xg_shmem_nc_runs, xg_shmem_nc_segs, xg_shmem_nc_pages_tot, xg_shmem_nc_fallback;
+    extern int xg_user_coalesce;
+    extern volatile unsigned long xg_user_holds, xg_user_pages, xg_user_runs, xg_user_alias, xg_user_revive, xg_user_retry;
+    void xg_td_stats_get(unsigned int *used, unsigned int *cap, unsigned long *pcpu_hits, unsigned long *slow_hits);
+}
+#include "xg_vm_xnu.h"
+// Cache detached IOBufferMemoryDescriptor handles only, never vm_page metadata.
+// All descriptor releases occur outside the spin lock. The caller zeroes on reuse.
+static IOSimpleLock *gReuseLock;
+struct XgBacking { xg_vm_xmem_t xm; void *kva; unsigned long long pa; };
+static XgBacking gReuse[2048]; // up to 64 MiB on this 4K-page platform
+static int gLimit, gHeld;
+static unsigned long gHit, gMiss, gPut, gFull;
+extern "C" xg_vm_xmem_t xg_shreuse_take(void **kva, unsigned long long *pa)
+{
+    if (!__atomic_load_n(&gLimit, __ATOMIC_RELAXED)) return nullptr;
+    XgBacking slot = {};
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(gReuseLock);
+    if (gHeld) {
+        slot = gReuse[--gHeld];
+        gReuse[gHeld] = {};
+        ++gHit;
+    } else if (gLimit) ++gMiss;
+    IOSimpleLockUnlockEnableInterrupt(gReuseLock, s);
+    if (slot.xm) { *kva = slot.kva; *pa = slot.pa; }
+    return slot.xm;
+}
+extern "C" int xg_shreuse_put(xg_vm_xmem_t xm, void *kva, unsigned long long pa)
+{
+    if (!__atomic_load_n(&gLimit, __ATOMIC_RELAXED)) return 0;
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(gReuseLock);
+    int keep = gHeld < gLimit;
+    if (keep) { gReuse[gHeld++] = {xm,kva,pa}; ++gPut; }
+    else if (gLimit) ++gFull;
+    IOSimpleLockUnlockEnableInterrupt(gReuseLock, s);
+    return keep;
+}
+static void xg_shreuse_resize(int limit)
+{
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(gReuseLock);
+    __atomic_store_n(&gLimit, limit, __ATOMIC_RELAXED);
+    while (gHeld > gLimit) {
+        auto xm = gReuse[--gHeld].xm;
+        gReuse[gHeld] = {};
+        IOSimpleLockUnlockEnableInterrupt(gReuseLock, s);
+        xg_vm_x_release(xm);
+        s = IOSimpleLockLockDisableInterrupt(gReuseLock);
+    }
+    IOSimpleLockUnlockEnableInterrupt(gReuseLock, s);
+}
+// End of backing cache
+// Non-contiguous 256-page (1 MiB) detached shmem_nc backing cache (debug.xegfx_nc_reuse).
+static IOSimpleLock *gNcReuseLock;
+struct XgNcBacking { xg_vm_xmem_t xm; void *kva; void *meta; unsigned int nsegs; unsigned int npages; };
+static XgNcBacking gNcReuse[256]; // up to 256 MiB of 1 MiB non-contiguous descriptors
+static int gNcLimit, gNcHeld;
+static unsigned long gNcHit, gNcMiss, gNcPut, gNcFull;
+static inline size_t xg_ncreuse_meta_bytes(unsigned int nsegs)
+{
+    return (size_t)nsegs * (sizeof(unsigned long long) + sizeof(unsigned int));
+}
+extern "C" int xg_ncreuse_enabled(void)
+{
+    return __atomic_load_n(&gNcLimit, __ATOMIC_RELAXED) > 0;
+}
+extern "C" void *xg_ncreuse_meta_alloc(unsigned int nsegs, unsigned long long **pa_out, unsigned int **np_out)
+{
+    if (!nsegs || nsegs > 256) return nullptr;
+    void *m = IOMalloc(xg_ncreuse_meta_bytes(nsegs));
+    if (!m) return nullptr;
+    if (pa_out) *pa_out = (unsigned long long *)m;
+    if (np_out) *np_out = (unsigned int *)((char *)m + (size_t)nsegs * sizeof(unsigned long long));
+    return m;
+}
+extern "C" void xg_ncreuse_meta_free(void *meta, unsigned int nsegs)
+{
+    if (meta && nsegs && nsegs <= 256)
+        IOFree(meta, xg_ncreuse_meta_bytes(nsegs));
+}
+extern "C" xg_vm_xmem_t xg_ncreuse_take(unsigned int npages, void **kva, void **meta_out,
+    unsigned long long **pa_out, unsigned int **np_out, unsigned int *nsegs_out)
+{
+    if (npages != 256 || !__atomic_load_n(&gNcLimit, __ATOMIC_RELAXED)) return nullptr;
+    XgNcBacking slot = {};
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(gNcReuseLock);
+    if (gNcHeld) {
+        slot = gNcReuse[--gNcHeld];
+        gNcReuse[gNcHeld] = {};
+        ++gNcHit;
+    } else if (gNcLimit) ++gNcMiss;
+    IOSimpleLockUnlockEnableInterrupt(gNcReuseLock, s);
+    if (slot.xm) {
+        *kva = slot.kva;
+        *meta_out = slot.meta;
+        *pa_out = (unsigned long long *)slot.meta;
+        *np_out = (unsigned int *)((char *)slot.meta + (size_t)slot.nsegs * sizeof(unsigned long long));
+        *nsegs_out = slot.nsegs;
+    }
+    return slot.xm;
+}
+extern "C" int xg_ncreuse_put(xg_vm_xmem_t xm, void *kva, void *meta, unsigned int nsegs, unsigned int npages)
+{
+    if (npages != 256 || !meta || !nsegs || nsegs > 256 || !__atomic_load_n(&gNcLimit, __ATOMIC_RELAXED)) return 0;
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(gNcReuseLock);
+    int keep = gNcHeld < gNcLimit;
+    if (keep) { gNcReuse[gNcHeld++] = {xm, kva, meta, nsegs, npages}; ++gNcPut; }
+    else if (gNcLimit) ++gNcFull;
+    IOSimpleLockUnlockEnableInterrupt(gNcReuseLock, s);
+    return keep;
+}
+static void xg_ncreuse_resize(int limit)
+{
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(gNcReuseLock);
+    __atomic_store_n(&gNcLimit, limit, __ATOMIC_RELAXED);
+    while (gNcHeld > gNcLimit) {
+        XgNcBacking slot = gNcReuse[--gNcHeld];
+        gNcReuse[gNcHeld] = {};
+        IOSimpleLockUnlockEnableInterrupt(gNcReuseLock, s);
+        xg_ncreuse_meta_free(slot.meta, slot.nsegs);
+        xg_vm_x_release(slot.xm);
+        s = IOSimpleLockLockDisableInterrupt(gNcReuseLock);
+    }
+    IOSimpleLockUnlockEnableInterrupt(gNcReuseLock, s);
+}
+// End of nc backing cache
+static int xegfx_ncreuse_ctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int v = __atomic_load_n(&gNcLimit, __ATOMIC_RELAXED);
+    int err = sysctl_handle_int(oid, &v, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (v < 0 || v > 256) return EINVAL;
+    xg_ncreuse_resize(v);
+    return 0;
+}
+static int xegfx_ncreuse_stats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char buf[192];
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(gNcReuseLock);
+    int held = gNcHeld;
+    unsigned long hit = gNcHit, miss = gNcMiss, put = gNcPut, full = gNcFull;
+    IOSimpleLockUnlockEnableInterrupt(gNcReuseLock, s);
+    snprintf(buf, sizeof(buf), "held %d hit %lu miss %lu put %lu full %lu", held, hit, miss, put, full);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+static int xegfx_td_stats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    unsigned int used = 0, cap = 0;
+    unsigned long ph = 0, sh = 0;
+    char buf[192];
+    xg_td_stats_get(&used, &cap, &ph, &sh);
+    snprintf(buf, sizeof(buf), "used %u cap %u pcpu_hits %lu slow_hits %lu", used, cap, ph, sh);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_nc_reuse, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_ncreuse_ctl, "I", "Maximum cached 256-page (1 MiB) non-contiguous shmem allocations (0 drains)");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_nc_reuse_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_ncreuse_stats, "A", "Detached 1 MiB shmem_nc backing reuse");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_td_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_td_stats, "A", "Thread shadow table occupancy and per-CPU cache hit stats");
+static int xegfx_shreuse_ctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int v = __atomic_load_n(&gLimit, __ATOMIC_RELAXED);
+    int err = sysctl_handle_int(oid,&v,0,req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (v < 0 || v > 2048) return EINVAL;
+    xg_shreuse_resize(v);
+    return 0;
+}
+static int xegfx_shreuse_stats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char buf[192];
+    IOInterruptState s = IOSimpleLockLockDisableInterrupt(gReuseLock);
+    int held=gHeld;
+    unsigned long hit=gHit, miss=gMiss, put=gPut, full=gFull;
+    IOSimpleLockUnlockEnableInterrupt(gReuseLock,s);
+    snprintf(buf,sizeof(buf),"held %d hit %lu miss %lu put %lu full %lu",held,hit,miss,put,full);
+    return SYSCTL_OUT(req,buf,strlen(buf)+1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_shreuse, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_shreuse_ctl, "I", "Maximum cached 8-page shmem allocations (0 drains)");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_shreuse_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_shreuse_stats, "A", "Detached shmem backing reuse");
+static int
+xegfx_shmem_stats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char b[128];
+    snprintf(b, sizeof(b), "runs %lu pages %lu fallback %lu",
+        xg_shmem_runs, xg_shmem_pages, xg_shmem_fallback);
+    return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+static int
+xegfx_shmem_nc_stats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char b[160];
+    snprintf(b, sizeof(b), "runs %lu segs %lu pages %lu fallback %lu",
+        xg_shmem_nc_runs, xg_shmem_nc_segs, xg_shmem_nc_pages_tot, xg_shmem_nc_fallback);
+    return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+static int
+xegfx_user_hold_stats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char b[192];
+    snprintf(b, sizeof(b), "holds %lu pages %lu runs %lu alias %lu revive %lu retry %lu",
+        xg_user_holds, xg_user_pages, xg_user_runs, xg_user_alias, xg_user_revive, xg_user_retry);
+    return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_nc_pages, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_shmem_nc_pages, 0,
+    "Non-contiguous bulk shmem pages cap (0 disables, 2..1024)");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem_nc_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_shmem_nc_stats, "A", "Non-contiguous bulk shmem stats");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_user_coalesce, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_user_coalesce, 0,
+    "Coalesce contiguous physical XG_RUN_USER runs up to 64 pages (0 disables)");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_user_hold_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_user_hold_stats, "A", "Userptr hold run coalescing and revival stats");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_batch, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_shmem_batch, 0,
+    "shmem pages per allocation (4/8/16, any other value uses individual pages)");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_shmem_stats, "A", "shmem bulk allocations and fallback counts");
+
 static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_stage, &sysctl__debug_xegfx_results, &sysctl__debug_xegfx_fd, &sysctl__debug_xegfx_mem, &sysctl__debug_xegfx_running,
 	&sysctl__debug_xegfx_progress, &sysctl__debug_xegfx_wdog, &sysctl__debug_xegfx_env, &sysctl__debug_xegfx_log,
 	&sysctl__debug_xegfx_hold,
 	&sysctl__debug_xegfx_trace,
 	&sysctl__debug_xegfx_spin,
+	&sysctl__debug_xegfx_shreuse, &sysctl__debug_xegfx_shreuse_stats,
+	&sysctl__debug_xegfx_nc_reuse, &sysctl__debug_xegfx_nc_reuse_stats,
+	&sysctl__debug_xegfx_td_stats,
+	&sysctl__debug_xegfx_shmem_batch, &sysctl__debug_xegfx_shmem_stats,
+	&sysctl__debug_xegfx_shmem_nc_pages, &sysctl__debug_xegfx_shmem_nc_stats,
+	&sysctl__debug_xegfx_user_coalesce, &sysctl__debug_xegfx_user_hold_stats,
+	&sysctl__debug_xegfx_gt_freq,
+	&sysctl__debug_xegfx_slpc_waitboost,
+	&sysctl__debug_xegfx_slpc_hold_ms,
+	&sysctl__debug_xegfx_slpc_ignore_eff,
+	&sysctl__debug_xegfx_slpc_min_mhz,
+	&sysctl__debug_xegfx_guc_trace_on,
+	&sysctl__debug_xegfx_guc_events,
+	&sysctl__debug_xegfx_ws_high_pid,
+	&sysctl__debug_xegfx_ws_high_hits,
 };
 
 /* Linux's struct va_format, the argument of "%pV" */
@@ -1051,11 +1368,13 @@ _start(kmod_info_t *ki, void *)
 	gIrqoffCall = thread_call_allocate(xg_irqoff_check, nullptr);
 	gStageLock = IOLockAlloc();
 	gLogLock = IOSimpleLockAlloc();
+	gReuseLock = IOSimpleLockAlloc();
+	gNcReuseLock = IOSimpleLockAlloc();
 	gSnapLock = IOLockAlloc();
 	gWdogCall = thread_call_allocate(xg_wdog_fire, nullptr);
 	gHoldCall = thread_call_allocate(xg_hold_fire, nullptr);
 	gTraceCall = thread_call_allocate(xg_trace_fire, nullptr);
-	if (!gStageLock || !gWdogCall || !gHoldCall || !gTraceCall || !gLogLock || !gSnapLock)
+	if (!gStageLock || !gWdogCall || !gHoldCall || !gTraceCall || !gLogLock || !gReuseLock || !gNcReuseLock || !gSnapLock)
 		return KERN_FAILURE;
 	/*
 	 * i915 stays off the display until XeGfx owns it, and gets the GuC explicitly: drm-kmod leaves enable_guc at -1 on
@@ -1083,6 +1402,10 @@ _stop(kmod_info_t *, void *)
 	thread_call_cancel(gTraceCall);
 	thread_call_free(gTraceCall);
 	IOLockFree(gStageLock);
+	xg_shreuse_resize(0);
+	xg_ncreuse_resize(0);
+	IOSimpleLockFree(gNcReuseLock);
+	IOSimpleLockFree(gReuseLock);
 	IOSimpleLockFree(gLogLock);
 	IOLockFree(gSnapLock);
 	return KERN_SUCCESS;

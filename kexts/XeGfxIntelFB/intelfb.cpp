@@ -844,9 +844,8 @@ public:
         setProperty("XeGfxLastClientType", (unsigned long long)type, 32);
         setProperty("XeGfxLastClientResult", (unsigned long long)(uint32_t)result, 32);
         XIFBLOG("newUserClient type %u result %#x", (unsigned)type, (unsigned)result);
-        // Publish XeGfxControllerReady only after IOFramebuffer::open() has completed
-        // and the first framebuffer client attaches, so XeGfxAccel's polling thread
-        // never races deliverModeChange() into an in-flight enableController()/open().
+        // Publish XeGfxControllerReady after IOFramebuffer::open() and the
+        // first framebuffer client attach so Display14 can accept high modes.
         if (result == kIOReturnSuccess && type == 0 && fControllerReady)
             publishControllerReady();
         return result;
@@ -876,8 +875,7 @@ public:
                 XIFBLOG("experimental modes %s: native mode %#x, depth %u, result %#x",
                         fModesActive ? "enabled" : "disabled", (unsigned)mode, (unsigned)depth, (unsigned)modeResult);
             }
-            // Defer XeGfxControllerReady until newUserClient(0) (or 500 ms fallback)
-            // so XeGfxAccel::waitControllerAndDeliverModeChange() never collides with open().
+            // Defer high-mode readiness until newUserClient(0), with a 500 ms fallback.
             if (!fCtrlReadyCall) {
                 fCtrlReadyCall = thread_call_allocate(
                     [](thread_call_param_t p0, thread_call_param_t) {

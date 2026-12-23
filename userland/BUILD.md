@@ -68,7 +68,9 @@ codesign --verify --deep --strict /Library/GPUBundles/XeGfxMTLDriver.bundle
 使用仓库根目录的 [build/build_coexist_plugin.py](../build/build_coexist_plugin.py)：
 
 ```bash
-python3 build/build_coexist_plugin.py <Vulkan-Headers/include> <现有运行库目录> <输出目录>
+python3 build/build_coexist_plugin.py <Vulkan-Headers/include> <现有运行库目录>
 ```
+
+固定复用仓库内的 `out/Metal/`。编译和签名校验成功后覆盖同名产物。不要按实验或版本另存 bundle，回滚使用统一备份系统。
 
 脚本会自动将 Objective-C 类名重写为 `XeGfx*`、隔离 allowlist 与缓存路径、拷贝并修正 `@loader_path/libdrm.2.dylib` 链接路径，并完成嵌套 ad-hoc 签名与 `codesign --verify --deep --strict` 校验。

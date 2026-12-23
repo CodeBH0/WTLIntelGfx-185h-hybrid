@@ -36,6 +36,8 @@ typedef unsigned char xf_u8;
 #define XF_PTE_MBZ		0xffcfc00000000ffcull
 static inline int xf_pte_real(xf_u64 v) { return (v & 1) && !(v & XF_PTE_MBZ); }
 
+#define XF_VTOTAL(p)		(0x6000cu + (xf_u32)(p) * 0x1000u)
+#define XF_PIPEDSL(p)		(0x70000u + (xf_u32)(p) * 0x1000u)
 #define XF_TRANSCONF(p)		(0x70008u + (xf_u32)(p) * 0x1000u)
 #define XF_FRMCOUNT(p)		(0x70040u + (xf_u32)(p) * 0x1000u)
 #define XF_PLANE_CTL(p)		(0x70180u + (xf_u32)(p) * 0x1000u)
@@ -55,7 +57,7 @@ enum {
 	XF_NO_SLOT = -4,	/* every slot is dead or the one on screen */
 	XF_SLOT_BUSY = -5,	/* the slot's range holds entries that are neither scratch nor ours: abandoned */
 	XF_TOO_BIG = -6,	/* more pages than a slot holds */
-	XF_NO_LATCH = -7,	/* the panel did not take the slot; the boot surface was put back */
+	XF_NO_LATCH = -7,	/* the panel did not take the requested slot */
 };
 
 struct xf_slot {
@@ -74,6 +76,8 @@ struct xf {
 	int pipe;
 	xf_u32 boot;			/* the boot framebuffer's GGTT address (PLANE_SURF before the first flip) */
 	xf_u32 front;			/* what PLANE_SURF shows now: boot or a slot */
+	xf_u32 pend;			/* a slot armed in PLANE_SURF whose latch the glue waits for outside the lock; 0 = none */
+	xf_u32 pendF0;			/* FRMCOUNT when that arm was written */
 	xf_u64 tick;
 	struct xf_slot s[XF_SLOTS];
 	xf_u32 base[XF_SLOTS];		/* GGTT address of each slot once xf_place() ran; 0 = no usable range */
@@ -141,13 +145,14 @@ static int xf_lookup(struct xf *x, xf_u64 key)
 	return -1;
 }
 
-/* a slot for a new surface: never the one on screen, never an abandoned one; the least recently used */
+/* Pick the least recently used slot that the display is neither scanning nor about to latch. */
 static int xf_pick(struct xf *x)
 {
 	int i, best = -1;
 
 	for (i = 0; i < XF_SLOTS; i++) {
-		if (x->s[i].state == 2 || xf_slot_addr(x, i) == x->front)
+		xf_u32 addr = xf_slot_addr(x, i);
+		if (x->s[i].state == 2 || addr == x->front || addr == x->pend)
 			continue;
 		if (best < 0 || x->s[i].lru < x->s[best].lru)
 			best = i;
@@ -162,6 +167,43 @@ static void xf_tlb_flush(volatile xf_u8 *bar)
 	xf_wr(bar, XF_GUC_TLB_INV, 1);
 }
 
+/* Retire only the entries we installed, before unpinning the backing.
+ * A timed-out arm can still latch after the software waiter returns. */
+static int xf_retire(struct xf *x, int i)
+{
+	if (!x->bar || !x->pte || i < 0 || i >= XF_SLOTS)
+		return 0;
+	struct xf_slot *sl = &x->s[i];
+	xf_u32 base = xf_slot_addr(x, i);
+	if (!base || sl->pages > XF_SLOT_PAGES || x->front == base || x->pend == base)
+		return 0;
+	for (int p = 0; p < 4; ++p) {
+		if (p != x->pipe && !(xf_rd(x->bar, XF_PLANE_CTL(p)) & 0x80000000u))
+			continue;
+		xf_u32 armed = xf_rd(x->bar, XF_PLANE_SURF(p)) & ~0xfffu;
+		xf_u32 live = xf_rd(x->bar, XF_PLANE_SURFLIVE(p)) & ~0xfffu;
+		if (armed - base < XF_SLOT_STRIDE || live - base < XF_SLOT_STRIDE)
+			return 0;
+	}
+	volatile xf_u64 *g = xf_gtt(x->bar) + (base >> 12);
+	xf_u64 *mine = x->pte[i];
+	for (xf_u32 j = 0; j < sl->pages; ++j) {
+		const xf_u64 entry = g[j];
+		if (entry == mine[j])
+			g[j] = sl->clear;
+		else if (entry != sl->clear)
+			sl->state = 2;
+		mine[j] = sl->clear;
+	}
+	if (sl->pages) {
+		(void)g[sl->pages - 1];
+		xf_tlb_flush(x->bar);
+	}
+	sl->pages = 0;
+	sl->key = 0;
+	return 1;
+}
+
 /*
  * Point slot i at the n pages in phys[] (4 KiB aligned physical addresses) for surface key. The slot's range is checked
  * first: all one entry the first time (i915's scratch), afterwards each entry scratch or what we wrote. Entries past n
@@ -174,7 +216,9 @@ static int xf_map(struct xf *x, int i, xf_u64 key, const xf_u64 *phys, xf_u32 n)
 	xf_u64 *mine = x->pte[i];
 	xf_u32 j;
 
-	if (n > XF_SLOT_PAGES)
+	if (sl->state == 2)
+		return XF_SLOT_BUSY;
+	if (!n || n > XF_SLOT_PAGES)
 		return XF_TOO_BIG;
 	if (sl->state == 0) {
 		xf_u64 first = g[0];
@@ -222,24 +266,55 @@ static int xf_map(struct xf *x, int i, xf_u64 key, const xf_u64 *phys, xf_u32 n)
 	return XF_OK;
 }
 
-/* PLANE_SURF := surf (its low flag bits kept); 1 when SURFLIVE shows it within a few frames */
-static int xf_show(struct xf *x, xf_u32 surf)
+/* PLANE_SURF := surf (its low flag bits kept); returns the FRMCOUNT at the write */
+static xf_u32 xf_write(struct xf *x, xf_u32 surf)
+{
+	xf_u32 reg = xf_rd(x->bar, XF_PLANE_SURF(x->pipe));
+
+	xf_wr(x->bar, XF_PLANE_SURF(x->pipe), surf | (reg & 0xfffu));
+	return xf_rd(x->bar, XF_FRMCOUNT(x->pipe));
+}
+
+/* wait until SURFLIVE shows surf; 0 once the panel passed 3 more frames without taking it */
+static int xf_wait(struct xf *x, xf_u32 surf, xf_u32 f0)
 {
 	volatile xf_u8 *bar = x->bar;
-	xf_u32 reg = xf_rd(bar, XF_PLANE_SURF(x->pipe)), f0, n;
+	xf_u32 n;
+#if defined(XF_WAIT_LINE) || defined(XF_PAUSE_NEAR)
+	xf_u32 vact = (xf_rd(bar, XF_VTOTAL(x->pipe)) & 0xffffu) + 1u;
+#endif
 
-	xf_wr(bar, XF_PLANE_SURF(x->pipe), surf | (reg & 0xfffu));
-	f0 = xf_rd(bar, XF_FRMCOUNT(x->pipe));
-	for (n = 0; n < 200u; n++) {
+	for (n = 0; n < 4000u; n++) {
 		if (xf_poll_hook)
 			xf_poll_hook(bar);
 		if ((xf_rd(bar, XF_PLANE_SURFLIVE(x->pipe)) & ~0xfffu) == surf)
 			return 1;
 		if (xf_rd(bar, XF_FRMCOUNT(x->pipe)) - f0 > 3)
 			break;
+#if defined(XF_WAIT_LINE)
+		{
+			xf_u32 line = xf_rd(bar, XF_PIPEDSL(x->pipe)) & 0xfffffu;
+			XF_WAIT_LINE(vact, line, n);
+		}
+#elif defined(XF_PAUSE_NEAR)
+		{
+			xf_u32 line = xf_rd(bar, XF_PIPEDSL(x->pipe)) & 0xfffffu;
+			if (vact >= 240u && line < vact && (vact - line) > 220u)
+				XF_PAUSE(n);
+			else
+				XF_PAUSE_NEAR(n);
+		}
+#else
 		XF_PAUSE(n);
+#endif
 	}
 	return (xf_rd(bar, XF_PLANE_SURFLIVE(x->pipe)) & ~0xfffu) == surf;
+}
+
+/* PLANE_SURF := surf; 1 when SURFLIVE shows it within a few frames */
+static int xf_show(struct xf *x, xf_u32 surf)
+{
+	return xf_wait(x, surf, xf_write(x, surf));
 }
 
 /* show slot i; if the panel does not take it, the boot surface goes back up */
@@ -257,13 +332,40 @@ static int xf_flip(struct xf *x, int i)
 		return XF_OK;
 	}
 	(void)xf_show(x, x->boot);
-	x->front = x->boot;
+	x->front = xf_rd(x->bar, XF_PLANE_SURFLIVE(x->pipe)) & ~0xfffu;
 	return XF_NO_LATCH;
+}
+
+/* arm slot i in PLANE_SURF while the caller holds the lock: 1 when the panel already shows it (nothing to wait for),
+ * 0 when it was written and the caller confirms with xf_confirm() outside the lock, <0 on no pipe */
+static int xf_arm(struct xf *x, int i)
+{
+	xf_u32 want = xf_slot_addr(x, i);
+
+	if (!x->bar)
+		return XF_NO_PIPE;
+	if (!x->boot)
+		x->boot = xf_rd(x->bar, XF_PLANE_SURF(x->pipe)) & ~0xfffu;
+	if (x->front == want &&
+	    (xf_rd(x->bar, XF_PLANE_SURF(x->pipe)) & ~0xfffu) == want &&
+	    (xf_rd(x->bar, XF_PLANE_SURFLIVE(x->pipe)) & ~0xfffu) == want)
+		return 1;
+	x->pendF0 = xf_write(x, want);
+	x->pend = want;
+	return 0;
+}
+
+/* the latch of the arm xf_arm wrote: 1 = the panel took it */
+static int xf_confirm(struct xf *x, xf_u32 surf, xf_u32 f0)
+{
+	return xf_wait(x, surf, f0);
 }
 
 /* back to the boot framebuffer; 1 when the panel took it (or was there) */
 static int xf_home(struct xf *x)
 {
+	if (x->pend)
+		return 0;
 	if (!x->boot || !x->bar || x->front == x->boot)
 		return 1;
 	if (!xf_show(x, x->boot))
