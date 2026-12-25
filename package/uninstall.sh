@@ -1,6 +1,6 @@
 #!/bin/bash
 # uninstall.sh -- Remove WTLIntelGfx-185h-hybrid runtime files and rebuild AuxKC.
-# Preserves NullMoth and all other kexts in /Library/Extensions.
+# Preserves NullMoth (including codeless NMTrustList.kext) and all other kexts in /Library/Extensions.
 set -euo pipefail
 
 [ "$(id -u)" -eq 0 ] || { echo "STOP: please run with sudo: sudo ./uninstall.sh"; exit 1; }
@@ -20,7 +20,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== 1/3 Unloading and removing XeGfx LaunchDaemons and scripts"
-for lbl in org.codebh.xegfx-coexist org.codebh.xegfx-watch; do
+for lbl in org.codebh.xegfx-coexist org.codebh.xegfx-watch com.nullmoth.xegfx-shmem-batch; do
   launchctl bootout "system/$lbl" >/dev/null 2>&1 || true
   rm -f "$DAEMONS/$lbl.plist"
 done
@@ -35,9 +35,18 @@ rm -rf "$GPUBUNDLES/XeGfxMTLDriver.bundle" "$GPUBUNDLES/xegfx-mtl"
 rm -f "$GPUBUNDLES/xegfx-allow.txt"
 
 echo "== 3/3 Rebuilding AuxiliaryKernelExtensions.kc"
-kmutil create -n aux --volume-root / --allow-missing-kdk --kernel "$KERNEL" \
-  -B "$BOOTKC" -S "$SYSKC" --repository "$EXT" -A "$KC_TMP" -z
-mv "$KC_TMP" "$KC"
+PARGS=()
+for k in NVRM.kext NVRMFB.kext NVAccel.kext NVRMAGDC.kext NMTrustList.kext; do
+  [ -d "$EXT/$k" ] && PARGS+=(-p "$EXT/$k")
+done
+if [ "${#PARGS[@]}" -gt 0 ]; then
+  kmutil create -n aux --volume-root / --allow-missing-kdk --kernel "$KERNEL" \
+    -B "$BOOTKC" -S "$SYSKC" --repository "$EXT" "${PARGS[@]}" -A "$KC_TMP" -z
+else
+  kmutil create -n aux --volume-root / --allow-missing-kdk --kernel "$KERNEL" \
+    -B "$BOOTKC" -S "$SYSKC" --repository "$EXT" -A "$KC_TMP" -z
+fi
+mv -f "$KC_TMP" "$KC"
 chown root:wheel "$KC"
 chmod 644 "$KC"
 

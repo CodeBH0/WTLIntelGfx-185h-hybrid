@@ -9,7 +9,7 @@ import tempfile
 
 REPO = Path(__file__).resolve().parent.parent
 PKG = REPO / 'package'
-DEFAULT_SRC = Path('/Library/NullMoth/backups/baseline/v2.0-igfx-direct-metal/xegfx')
+DEFAULT_SRC = Path('/')
 
 
 def copy_tree(src: Path, dst: Path):
@@ -21,10 +21,10 @@ def copy_tree(src: Path, dst: Path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--version', default='v2.0.0-185h', help='Release version string')
+    parser.add_argument('--version', default='v2.6.0-185h', help='Release version string')
     parser.add_argument('--src-root', type=Path, default=DEFAULT_SRC,
-                        help='Root containing Library/Extensions and Library/GPUBundles (default: baseline v2.0)')
-    parser.add_argument('--out', type=Path, default=REPO / 'xegfx-185h-v2.0-full.tar.gz',
+                        help='Root containing Library/Extensions and Library/GPUBundles (default: /)')
+    parser.add_argument('--out', type=Path, default=REPO / 'xegfx-185h-v2.6-full.tar.gz',
                         help='Output .tar.gz path')
     args = parser.parse_args()
 
@@ -37,12 +37,16 @@ def main():
         root.mkdir()
 
         # 1. Kexts
-        for k in ('XeGfx.kext', 'XeGfxIntelFB.kext', 'XeGfxAGDC.kext', 'XeGfxAccel.kext'):
-            copy_tree(src / 'Library/Extensions' / k, root / 'Library/Extensions' / k)
+        kexts = ('XeGfx.kext', 'XeGfxIntelFB.kext', 'XeGfxAGDC.kext', 'XeGfxAccel.kext')
+        for k in kexts:
+            dst = root / 'Library/Extensions' / k
+            copy_tree(src / 'Library/Extensions' / k, dst)
+            subprocess.run(['codesign', '--verify', '--deep', '--strict', str(dst)], check=True)
 
         # 2. Metal bundle + allowlist
-        copy_tree(src / 'Library/GPUBundles/XeGfxMTLDriver.bundle',
-                  root / 'Library/GPUBundles/XeGfxMTLDriver.bundle')
+        bundle_dst = root / 'Library/GPUBundles/XeGfxMTLDriver.bundle'
+        copy_tree(src / 'Library/GPUBundles/XeGfxMTLDriver.bundle', bundle_dst)
+        subprocess.run(['codesign', '--verify', '--deep', '--strict', str(bundle_dst)], check=True)
         allow_src = src / 'Library/GPUBundles/xegfx-allow.txt'
         allow_dst = root / 'Library/GPUBundles/xegfx-allow.txt'
         if allow_src.is_file():
@@ -65,10 +69,14 @@ def main():
 
         daemons = root / 'Library/LaunchDaemons'
         daemons.mkdir(parents=True, exist_ok=True)
-        shutil.copy(PKG / 'coexist/org.codebh.xegfx-coexist.plist',
-                     daemons / 'org.codebh.xegfx-coexist.plist')
-        shutil.copy(PKG / 'coexist/org.codebh.xegfx-watch.plist',
-                     daemons / 'org.codebh.xegfx-watch.plist')
+        for plist in (
+            'org.codebh.xegfx-coexist.plist',
+            'org.codebh.xegfx-watch.plist',
+            'com.nullmoth.xegfx-shmem-batch.plist',
+        ):
+            p_src = PKG / 'coexist' / plist
+            if p_src.is_file():
+                shutil.copy(p_src, daemons / plist)
 
         # 4. Standalone OpenCore EFI escape tool + configurator
         efi_dst = root / 'efi'
@@ -79,8 +87,10 @@ def main():
 
         # 5. Installer, uninstaller, docs, licenses, VERSION
         for name in ('install.sh', 'uninstall.sh'):
-            shutil.copy(PKG / name, root / name)
-            (root / name).chmod(0o755)
+            dst = root / name
+            shutil.copy(PKG / name, dst)
+            dst.chmod(0o755)
+            subprocess.run(['bash', '-n', str(dst)], check=True)
         shutil.copy(PKG / '安装说明.md', root / '安装说明.md')
         shutil.copy(REPO / 'LICENSE', root / 'LICENSE')
         shutil.copy(REPO / 'NOTICE', root / 'NOTICE')

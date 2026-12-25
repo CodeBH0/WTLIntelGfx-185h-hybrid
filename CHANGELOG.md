@@ -4,6 +4,27 @@
 
 ---
 
+## 2026-12-26
+
+### v2.6.0-185h：10-bit/HDR10 与 30-bit 零拷贝直翻、跨重启背光记忆、Phase 4 UI 性能收口与 60/120/165 Hz 硬件高刷
+- **10-bit 桌面、HDR10 与原生 30-bit `'l10r'` 零拷贝直翻（`XeGfxIntelFB 0.25 → 0.27` / `XeGfxAccel 0.9.20 → 0.9.21`）**：
+  - `XeGfxIntelFB` 实现 Display 14 10-bpc VDSC 1.1 PPS（VESA Table E-5 RC 参数）、`TRANS_DDI_BPC_10`、`PIPE_MISC_BPC_10`、`TRANS_MSA_10_BPC`、`PLANE_CTL_FORMAT_XRGB_2101010` 及 8-bpc 链路兜底回退；支持 CTA-861 PQ EDID 检测、`0x5xx00` HDR10 BT.2100 孪生模式、DP 1.4a HDR Static Metadata SDP 与 VSC BT.2020 SDP。
+  - 复用 `nvfb10bit=1` / `nvfbhdr=1` / `nvfb30bitexp=1` 开关（另支持 `xeintelfb10bit` / `-xeintelfbno10bit` / `-xeintelfbnohdr` 逃生）。
+  - `XeGfxAccel` 零拷贝 `xeflip` 原生直翻 `'l10r'`（同 VBlank 原子切换 `PLANE_CTL`），并提供 64-bit 整型无 SIMD 的 `'BGRA'`/`'l10r'`/`'RGhA'` 拷贝回退路径。
+  - **修复 8-bit ↔ 10-bit 切换红屏闪烁（`0.27` / `0.9.21`）**：`xifbMtlSwitchScanout` 期间保持 `PLANE_CTL` 匹配旧缓冲像素格式（消除 8-bit `ARGB8888` Alpha=`0xFF` 被错读成 10-bit 纯红的 ~500 ms 闪烁），由 `XeGfxAccel`（`xeflip` 首帧直翻或早期拷贝路径 `sfence` 后）原子切换 `PLANE_CTL`。
+- **跨重启与跨卡内屏背光记忆（`XeGfxIntelFB 0.26 → 0.27`）**：
+  - 新增 `xifb_backlight.h`，与 NullMoth 共用 NVRAM 变量 `/options/nullmoth-backlight`（v2 3 字节小端 `0..65535`，兼容旧 1 字节/v1），Intel↔Intel 与 Intel↔NVIDIA 重启后均保持上次关机前亮度。
+  - `XeGfxIntelFramebuffer::start()` 映射 BAR0 后立即恢复 PWM；`XeGfxBacklight` 切换为 4 键 `0..65535` 协议（`brightness`/`linear-brightness` 互同步、`brightness-probe`↔`linear-brightness-probe` 互同步）、拦截启动满亮与电源态 `255` 覆盖，并采用 2 s 防抖落盘。
+- **Phase 1–4 全链路 UI 性能优化（`XeGfx 0.0.57 → 0.0.59` / `XeGfxAccel 0.9.17 → 0.9.21` / `XeGfxMTLDriver` Phase 4）**：
+  - **Metal 插件与 ANV**：引入 `ic2`、`nobusy`、`surfkey`、`poolkeep`、Mesa ANV `slabmap` 与 `ebsel v3` 按命令缓冲选择性 BO 提交（`avg_bo 228.3 → 48.0`、`uptr 170.1 → 0.2`），修复 `tileload` 渲染残影并收敛 8-slot `fbloop`。
+  - **内核栈**：`XeGfx 0.0.59` 实现 GuC/SLPC 调频、PFN pctrie + slab、`sg_kmalloc→kmalloc`、`shmem_batch=8`、`nc_reuse=256`、`user_coalesce=1` 与 `ws_high_pid` 高优调度；`XeGfxAccel` 支持 2 线程并行 CLWB 写回、扫描线精准唤醒与开机竞态修复。
+  - **实测收益**：60 Hz 台前调度重负载 9 轮镜像 A/B `fps 39.6 → 46.8/s (+18.2%)`、`sub 1061.9 → 353.0 ms (-66.8%)`、`p95 39.16 → 33.76 ms`、零残影；120 Hz 日用桌面 `present 118.8 FPS`、`blur 82.2 FPS`。
+- **Display 14 原生 60 / 120 / 165 Hz 硬件刷新率切换（`XeGfxIntelFB 0.24`）**：
+  - 支持 `/Library/NullMoth/edid-override/` EDID/DisplayID 覆盖与 3200×2000 60/120/165 Hz 硬件切换（C10 PHY HBR3、CDCLK、双 VDSC 引擎、全寄存器快照回滚）。
+- **发行包与安装脚本升级**：纳入 `com.nullmoth.xegfx-shmem-batch.plist` 与最新 `xegfx-watch`；`install.sh` / `uninstall.sh` 重建 `AuxKC` 新增 `-p` 兜底以防止无代码 `NMTrustList.kext` 被 `kmutil` 静默丢弃；`build_release_tarball.py` 自动校验签名与脚本语法。
+
+---
+
 ## 2026-12-07
 
 ### v2.0.0-185h：开机直进 Metal 态、OpenCore 单次禁用逃生入口与完整发行打包

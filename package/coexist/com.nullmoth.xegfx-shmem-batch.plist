@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.nullmoth.xegfx-shmem-batch</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>i=0; while [ $i -lt 120 ]; do /usr/sbin/sysctl -w debug.xegfx_shmem_batch=8 debug.xegfx_shmem_nc_pages=256 debug.xegfx_nc_reuse=256 debug.xegfx_user_coalesce=1 debug.xegfxaccel_xeflip_flush_workers=2 &amp;&amp; exit 0; i=$((i+1)); sleep 5; done; exit 1</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>
