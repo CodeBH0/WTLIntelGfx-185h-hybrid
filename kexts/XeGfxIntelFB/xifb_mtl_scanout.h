@@ -385,7 +385,11 @@ XifbMtlScanoutResult xifbMtlSwitchScanout(Port &port, const XifbMtlScanout &targ
 
         port.write(pipe, pipeConfig & ~active);
         if (!port.wait(pipe, active, active, 50000)) return fail("pipe enable");
-        enablePlanes(mode.scan30);
+        // Keep Plane 1 in original.scan30 format while scanoutSurface still holds pixels
+        // from before this modeset: switching PLANE_CTL to XRGB2101010 over an 8-bit ARGB8888
+        // buffer turns alpha=0xff black pixels solid red for the ~500 ms refresh16() window.
+        // XeGfxAccel atomically switches PLANE_CTL when the first new-format frame lands.
+        enablePlanes(original.scan30);
         if (recovering) {
             port.write(XIFB_REG_VIDEO_DIP_CTL_A, dipCtlOrig);
         } else {

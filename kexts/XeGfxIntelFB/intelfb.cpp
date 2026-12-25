@@ -17,6 +17,7 @@
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSString.h>
 #include "../xegfx_boot.h"
+#include "xifb_backlight.h"
 #include "xifb_mtl_mode.h"
 #include "xifb_mtl_scanout.h"
 #include <sys/sysctl.h>
@@ -85,7 +86,7 @@ static void xifbGuardClear()
 // kmutil places a kext in a kernel collection only with a _kmod_info symbol (Xcode generates it; this build does not)
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.25", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.27", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
 
@@ -477,19 +478,15 @@ static bool xifbAddConsoleRange(IOService *pci)
 #define XIFB_P1_SIZE   0x70190
 
 
-// <backlight> Native brightness (2026-11-17). The firmware leaves the eDP backlight on the south display PWM, controller 0
-// (BXT_BLC_PWM_CTL 0xc8250 enabled, FREQ 0xc8254, DUTY 0xc8258; Broxton layout on display version 14), and nothing in
-// macOS drove it: the panel was an AppleDisplay with no brightness. IOGraphics needs three things for the built-in panel
-// and its slider: a service named "backlight" before the first framebuffer opens (SSDT-PNLF, _CID "backlight"); the
-// framebuffer reporting a built-in TFT panel (kConnectionFlags + getAppleSense, so AppleBacklightDisplay matches); and an
-// IODisplayParameterHandler under that backlight service, which IODisplay adds and which owns "brightness". Here the
-// framebuffer publishes its register window and XeGfxBacklight (below, on PNLF's APP0002) writes DUTY. Brightness
-// 0-1024 maps to 1-100% of the PWM period, so the panel never goes black. Boot-arg -xeintelfbnobl turns all of it off.
+// <backlight> Native brightness (2026-11-17) + NVRAM persistence (2026-12-26). The firmware leaves the eDP backlight
+// on the south display PWM, controller 0 (BXT_BLC_PWM_CTL 0xc8250 enabled, FREQ 0xc8254, DUTY 0xc8258; Broxton layout
+// on display version 14) at 100% on cold boot. Here the framebuffer publishes its register window, restores any saved
+// level from /options/nullmoth-backlight immediately, and XeGfxBacklight (below, on PNLF's APP0002) drives DUTY over
+// the 0..65535 logical range (mapped to 1..100% of PWM period) with probe sync, startup-max clamping, and debounced
+// NVRAM persistence shared with NullMoth. Boot-arg -xeintelfbnobl turns all of it off.
 #define XIFB_BL_CTL  0xc8250
 #define XIFB_BL_FREQ 0xc8254
 #define XIFB_BL_DUTY 0xc8258
-#define XIFB_BL_MAX  1024
-#define XIFB_BL_LMAX 65536   // the linear keys' range, as on Intel MacBooks
 static volatile uint32_t *gBlRegs;   // set by the framebuffer once its BAR 0 is mapped
 static bool xifbBlOff() { int off = 0; return PE_parse_boot_argn("-xeintelfbnobl", &off, sizeof off); }
 static uint32_t xifbBlFreq()         // the PWM period, 0 when the controller is off or not reachable
@@ -497,20 +494,47 @@ static uint32_t xifbBlFreq()         // the PWM period, 0 when the controller is
     if (!gBlRegs || !(gBlRegs[XIFB_BL_CTL / 4] & 0x80000000u)) return 0;
     return gBlRegs[XIFB_BL_FREQ / 4];
 }
-static int xifbBlGet()
+static int32_t xifbBlGet()
 {
     const uint32_t f = xifbBlFreq();
     if (!f) return -1;
-    const uint64_t pm = (uint64_t)gBlRegs[XIFB_BL_DUTY / 4] * 1000 / f;   // per mille
-    return pm <= 10 ? 0 : pm >= 1000 ? XIFB_BL_MAX : (int)((pm - 10) * XIFB_BL_MAX / 990);
+    return xifbBlLevelFromDuty(f, gBlRegs[XIFB_BL_DUTY / 4]);
 }
 static bool xifbBlSet(uint32_t v)
 {
     const uint32_t f = xifbBlFreq();
     if (!f) return false;
-    if (v > XIFB_BL_MAX) v = XIFB_BL_MAX;
-    gBlRegs[XIFB_BL_DUTY / 4] = (uint32_t)((uint64_t)f * (10 + (uint64_t)v * 990 / XIFB_BL_MAX) / 1000);
+    gBlRegs[XIFB_BL_DUTY / 4] = xifbBlDutyFromLevel(f, v);
     return true;
+}
+static bool xifbBlNvramRead(uint32_t *level)
+{
+    if (!level) return false;
+    IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!options) return false;
+    OSObject *obj = options->copyProperty(XIFB_BL_NV_VAR);
+    OSData *d = OSDynamicCast(OSData, obj);
+    uint32_t decoded = 0;
+    const bool ok = d && xifbBlDecodeNvram((const uint8_t *)d->getBytesNoCopy(), d->getLength(), decoded);
+    if (obj) obj->release();
+    options->release();
+    if (ok) *level = decoded;
+    return ok;
+}
+static bool xifbBlNvramWrite(uint32_t level)
+{
+    const uint32_t clamped = xifbBlClampLevel(level);
+    uint32_t cur = 0;
+    if (xifbBlNvramRead(&cur) && cur == clamped) return true;
+    IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!options) return false;
+    uint8_t bytes[3];
+    xifbBlEncodeNvram(clamped, bytes);
+    OSData *d = OSData::withBytes(bytes, sizeof bytes);
+    const bool ok = d && options->setProperty(XIFB_BL_NV_VAR, d);
+    if (d) d->release();
+    options->release();
+    return ok;
 }
 // </backlight>
 
@@ -1165,7 +1189,17 @@ public:
         if (!curSetup()) fCurReady = false;
         if (fR && !xifbBlOff()) {   // <backlight>
             gBlRegs = fR;
-            XIFBLOG("backlight: PWM %s, period %u, brightness %d of %d", xifbBlFreq() ? "on" : "OFF", xifbBlFreq(), xifbBlGet(), XIFB_BL_MAX);
+            const uint32_t freq = xifbBlFreq();
+            const int32_t hwCur = xifbBlGet();
+            uint32_t saved = 0;
+            if (freq && xifbBlNvramRead(&saved)) {
+                xifbBlSet(saved);
+                XIFBLOG("backlight: PWM on, period %u, brightness %d -> restored %u of %d (NVRAM)",
+                        freq, (int)hwCur, (unsigned)saved, (int)kXifbBlMax);
+            } else {
+                XIFBLOG("backlight: PWM %s, period %u, brightness %d of %d",
+                        freq ? "on" : "OFF", freq, (int)hwCur, (int)kXifbBlMax);
+            }
         }
         bool vram = OSDynamicCast(IOPCIDevice, provider) && xifbAddConsoleRange(provider);
         setProperty("XeGfxConsoleAperture", vram);
@@ -1620,61 +1654,198 @@ OSDefineMetaClassAndStructors(XeGfxIntelFramebuffer, IONDRVFramebuffer)
 class XeGfxBacklight : public IODisplayParameterHandler {
     OSDeclareDefaultStructors(XeGfxBacklight)
     IODisplay *fDisplay = nullptr;
+    OSDictionary *fParameters = nullptr;
+    IOLock *fLock = nullptr;
+    thread_call_t fPersist = nullptr;
+    XifbBacklightState fState {};
+    volatile bool fStopping = false;
+
+    static XifbBlKey classifyKey(const OSSymbol *name) {
+        if (name == gIODisplayBrightnessKey) return XifbBlKey::Brightness;
+        if (name == gIODisplayLinearBrightnessKey) return XifbBlKey::LinearBrightness;
+        if (name == gIODisplayBrightnessProbeKey) return XifbBlKey::BrightnessProbe;
+        if (name == gIODisplayLinearBrightnessProbeKey) return XifbBlKey::LinearBrightnessProbe;
+        return XifbBlKey::Other;
+    }
+    static const OSSymbol *pairedKey(XifbBlKey k) {
+        switch (k) {
+        case XifbBlKey::Brightness: return gIODisplayLinearBrightnessKey;
+        case XifbBlKey::LinearBrightness: return gIODisplayBrightnessKey;
+        case XifbBlKey::BrightnessProbe: return gIODisplayLinearBrightnessProbeKey;
+        case XifbBlKey::LinearBrightnessProbe: return gIODisplayBrightnessProbeKey;
+        default: return nullptr;
+        }
+    }
+    void schedulePersist(uint64_t deadline) {
+        if (!fPersist || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+        retain();
+        if (thread_call_enter_delayed(fPersist, deadline)) release();
+    }
+    static void persistFire(thread_call_param_t p, thread_call_param_t) {
+        auto *me = static_cast<XeGfxBacklight *>(p);
+        me->runPersist();
+        me->release();
+    }
+    void runPersist() {
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+        int32_t target = -1;
+        uint64_t deadline = 0;
+        if (fLock) IOLockLock(fLock);
+        if (fState.persistPending >= 0 && fState.persistPending == fState.userLevel) {
+            target = fState.persistPending;
+            deadline = fState.persistDeadline;
+        }
+        if (fLock) IOLockUnlock(fLock);
+        if (target < 0) return;
+
+        if (mach_absolute_time() < deadline) {
+            schedulePersist(deadline);
+            return;
+        }
+        if (xifbBlNvramWrite((uint32_t)target)) {
+            if (fLock) IOLockLock(fLock);
+            if (fState.persistPending == target) fState.persistPending = -1;
+            if (fLock) IOLockUnlock(fLock);
+            setProperty("XeGfxBacklightSaved", (unsigned long long)(uint32_t)target, 32);
+            XIFBLOG("backlight: saved %d of %d to NVRAM (%s)", (int)target, (int)kXifbBlMax, XIFB_BL_NV_VAR);
+        } else {
+            uint64_t retry = 0;
+            clock_interval_to_deadline((uint32_t)kXifbBlSaveDelaySec, kSecondScale, &retry);
+            if (fLock) IOLockLock(fLock);
+            fState.persistDeadline = retry;
+            if (fLock) IOLockUnlock(fLock);
+            schedulePersist(retry);
+        }
+    }
 public:
     IOService *probe(IOService *provider, SInt32 *score) override {
         return !xegfx_fb_boot_enabled() || xifbBlOff() ? nullptr : IODisplayParameterHandler::probe(provider, score);
     }
     bool start(IOService *provider) override {
         if (!IODisplayParameterHandler::start(provider)) return false;
+        fLock = IOLockAlloc();
+        fPersist = thread_call_allocate(persistFire, this);
+        uint32_t saved = 0;
+        if (xifbBlNvramRead(&saved)) {
+            xifbBlInit(fState, true, saved, kXifbBlMax);
+            setProperty("XeGfxBacklightSaved", (unsigned long long)saved, 32);
+        }
         registerService();
-        XIFBLOG("backlight: handler on %s", provider->getName());
+        XIFBLOG("backlight: handler on %s (nvram saved=%u level=%d)",
+                provider->getName(), fState.haveSaved ? 1u : 0u, (int)fState.userLevel);
         return true;
+    }
+    void stop(IOService *provider) override {
+        __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+        if (fPersist && thread_call_cancel(fPersist)) release();
+        IODisplayParameterHandler::stop(provider);
+    }
+    void free() override {
+        OSDictionary *params = nullptr;
+        if (fLock) IOLockLock(fLock);
+        params = fParameters;
+        fParameters = nullptr;
+        if (fLock) IOLockUnlock(fLock);
+        OSSafeReleaseNULL(params);
+        IODisplayParameterHandler::free();
     }
     bool setDisplay(IODisplay *display) override {
         IODisplayConnect *c = display ? display->getConnection() : nullptr;
         if (!c || !OSDynamicCast(XeGfxIntelFramebuffer, c->getFramebuffer())) return false;
-        const int cur = xifbBlGet();
-        if (cur < 0) { XIFBLOG("backlight: PWM not reachable, no brightness for %s", display->getName()); return false; }
+        const int32_t hwCur = xifbBlGet();
+        if (hwCur < 0) { XIFBLOG("backlight: PWM not reachable, no brightness for %s", display->getName()); return false; }
+
+        uint32_t saved = 0;
+        bool needNvramCheck = false;
+        if (fLock) IOLockLock(fLock);
+        needNvramCheck = !fState.initialized;
+        if (fLock) IOLockUnlock(fLock);
+        const bool hasSaved = needNvramCheck && xifbBlNvramRead(&saved);
+
+        int32_t initial = hwCur;
+        bool haveSaved = false;
+        if (fLock) IOLockLock(fLock);
+        if (!fState.initialized) xifbBlInit(fState, hasSaved, saved, hwCur);
+        initial = fState.userLevel;
+        haveSaved = fState.haveSaved;
+        if (fLock) IOLockUnlock(fLock);
+
         OSObject *old = display->copyProperty(gIODisplayParametersKey);
         OSDictionary *params = OSDynamicCast(OSDictionary, old) ? OSDictionary::withDictionary((OSDictionary *)old)
-                                                                : OSDictionary::withCapacity(2);
+                                                                : OSDictionary::withCapacity(4);
         OSSafeReleaseNULL(old);
         if (!params) return false;
-        IODisplay::addParameter(params, gIODisplayBrightnessKey, 0, XIFB_BL_MAX);
-        IODisplay::setParameter(params, gIODisplayBrightnessKey, cur);
-        // CoreBrightness drives the built-in panel through the linear keys, not "brightness" (2026-11-17: the slider moved,
-        // "brightness" stayed 1024 and nothing reached doIntegerSet). Same PWM behind all of them.
-        const SInt32 lin = (SInt32)((int64_t)cur * XIFB_BL_LMAX / XIFB_BL_MAX);
-        IODisplay::addParameter(params, gIODisplayLinearBrightnessKey, 0, XIFB_BL_LMAX);
-        IODisplay::setParameter(params, gIODisplayLinearBrightnessKey, lin);
-        IODisplay::addParameter(params, gIODisplayUsableLinearBrightnessKey, 0, XIFB_BL_LMAX);
-        IODisplay::setParameter(params, gIODisplayUsableLinearBrightnessKey, lin);
-        IODisplay::addParameter(params, gIODisplayBrightnessProbeKey, 0, XIFB_BL_MAX);
-        IODisplay::setParameter(params, gIODisplayBrightnessProbeKey, cur);
-        IODisplay::addParameter(params, gIODisplayLinearBrightnessProbeKey, 0, XIFB_BL_LMAX);
-        IODisplay::setParameter(params, gIODisplayLinearBrightnessProbeKey, lin);
+        IODisplay::addParameter(params, gIODisplayBrightnessKey, 0, kXifbBlMax);
+        IODisplay::setParameter(params, gIODisplayBrightnessKey, initial);
+        IODisplay::addParameter(params, gIODisplayLinearBrightnessKey, 0, kXifbBlMax);
+        IODisplay::setParameter(params, gIODisplayLinearBrightnessKey, initial);
+        IODisplay::addParameter(params, gIODisplayBrightnessProbeKey, 0, kXifbBlMax);
+        IODisplay::setParameter(params, gIODisplayBrightnessProbeKey, initial);
+        IODisplay::addParameter(params, gIODisplayLinearBrightnessProbeKey, 0, kXifbBlMax);
+        IODisplay::setParameter(params, gIODisplayLinearBrightnessProbeKey, initial);
         display->setProperty(gIODisplayParametersKey, params);
-        params->release();
+
+        OSDictionary *replaced = nullptr;
+        if (fLock) IOLockLock(fLock);
+        replaced = fParameters;
+        fParameters = params;
+        if (fLock) IOLockUnlock(fLock);
+        OSSafeReleaseNULL(replaced);
+
         fDisplay = display;
-        XIFBLOG("backlight: brightness %d of %d on %s", cur, XIFB_BL_MAX, display->getName());
+        xifbBlSet((uint32_t)initial);
+        setProperty("XeGfxBacklightLevel", (unsigned long long)(uint32_t)initial, 32);
+        XIFBLOG("backlight: brightness %d of %d on %s (saved=%u)", (int)initial, (int)kXifbBlMax, display->getName(), haveSaved ? 1u : 0u);
         return true;
     }
     bool doIntegerSet(OSDictionary *params, const OSSymbol *name, UInt32 value) override {
-        uint32_t v;
-        if (name == gIODisplayBrightnessKey || name == gIODisplayBrightnessProbeKey) v = value;
-        else if (name == gIODisplayLinearBrightnessKey || name == gIODisplayUsableLinearBrightnessKey
-                 || name == gIODisplayLinearBrightnessProbeKey) {
-            // 0.9.6 log: the slider arrives as brightness-probe (526, 0, 174, 610 ...) while CoreBrightness keeps writing
-            // linear-brightness = 65536 (1000+ times), which put the panel back at 100% after every move. The linear keys
-            // are accepted and left alone; brightness-probe and brightness (fades, display sleep) drive the PWM.
-            static unsigned l; if (l++ < 6 || l % 1000 == 0) XIFBLOG("backlight: %s = %u kept, PWM unchanged [%u]", name->getCStringNoCopy(), (unsigned)value, l);
-            return true;
-        } else {
+        const XifbBlKey key = classifyKey(name);
+        if (key == XifbBlKey::Other) {
             static unsigned m; if (m++ < 12) XIFBLOG("backlight: not ours: %s = %u", name ? name->getCStringNoCopy() : "?", (unsigned)value);
             return false;
         }
-        static unsigned n; if (n++ < 40 || n % 200 == 0) XIFBLOG("backlight: %s = %u -> %u of %d [%u]", name->getCStringNoCopy(), (unsigned)value, v, XIFB_BL_MAX, n);
-        return xifbBlSet(v);
+        const bool hasValueKey = params && params->getObject("value") != nullptr;
+        uint64_t deadline = 0;
+        clock_interval_to_deadline((uint32_t)kXifbBlSaveDelaySec, kSecondScale, &deadline);
+
+        XifbBlDecision dec {};
+        OSDictionary *dict = nullptr;
+        int32_t userTarget = 0;
+        if (fLock) IOLockLock(fLock);
+        dec = xifbBlHandleSet(fState, key, (uint32_t)value, hasValueKey, deadline);
+        userTarget = fState.userLevel;
+        if ((dec.syncSelfKey || dec.syncOtherKey) && fParameters) {
+            dict = fParameters;
+            dict->retain();
+        }
+        if (fLock) IOLockUnlock(fLock);
+
+        if (dict) {
+            if (dec.syncSelfKey && name) IODisplay::setParameter(dict, name, dec.syncLevel);
+            if (dec.syncOtherKey) {
+                const OSSymbol *other = pairedKey(key);
+                if (other) IODisplay::setParameter(dict, other, dec.syncLevel);
+            }
+            dict->release();
+        }
+        if (dec.isProbe) return dict != nullptr;
+
+        if (dec.startupDefault) {
+            static unsigned sd; if (sd++ < 6)
+                XIFBLOG("backlight: %s = %u clamped to saved %d (start-up default, not saved)",
+                        name->getCStringNoCopy(), (unsigned)value, (int)userTarget);
+        } else {
+            static unsigned n; if (n++ < 40 || n % 200 == 0)
+                XIFBLOG("backlight: %s (%s) = %u -> %d of %d (target=%d) [%u]",
+                        name->getCStringNoCopy(), dec.isUserRequest ? "user" : "power",
+                        (unsigned)value, (int)dec.applyLevel, (int)kXifbBlMax, (int)userTarget, n);
+        }
+
+        const bool ok = !dec.applyPwm || xifbBlSet((uint32_t)dec.applyLevel);
+        if (ok && dec.isUserRequest)
+            setProperty("XeGfxBacklightLevel", (unsigned long long)(uint32_t)userTarget, 32);
+        if (ok && dec.schedulePersist) schedulePersist(deadline);
+        return ok;
     }
     bool doDataSet(const OSSymbol *name, OSData *value) override { return false; }
     bool doUpdate() override { return true; }

@@ -799,15 +799,26 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, voi
     }
     return nvXeFlipDo(a, fb, head, s, bar, p, pipe);
 }
-// after a copied frame (it went into the boot framebuffer): show the boot framebuffer again
-static void nvXeFlipHome(bool boot30 = false)
+// after a copied frame (it went into the boot framebuffer): show the boot framebuffer again and sync PLANE_CTL format
+static void nvXeFlipHome(NVAccel *a, unsigned w, unsigned h, unsigned pitch, bool boot30 = false)
 {
-    IOLock *l = gXfLock;
+    IOLock *l = xfLock();
     if (!l) return;
     IOLockLock(l);
-    if (gXf.bar && gXf.boot && (gXf.front != gXf.boot || gXf.front_fmt30 != (boot30 ? 1u : 0u)) &&
-        xf_home_fmt(&gXf, boot30 ? 1 : 0))
-        OSAddAtomic64(1, &gCntXfHomes);
+    if (gXf.bar && gXf.boot) {
+        const xf_u32 wantFmt = boot30 ? XF_PLANE_FMT_XRGB2101010 : XF_PLANE_FMT_XRGB8888;
+        const xf_u32 curFmt = xf_rd(gXf.bar, XF_PLANE_CTL(gXf.pipe)) & (XF_PLANE_FMT_MASK | XF_PLANE_ORDER_RGBX);
+        if ((gXf.front != gXf.boot || curFmt != wantFmt) && xf_home_fmt(&gXf, boot30 ? 1 : 0))
+            OSAddAtomic64(1, &gCntXfHomes);
+    } else if (a && a->fPCI) {
+        // Early boot copy path (before xeflip is enabled): sync PLANE_CTL format after pixels land in boot FB.
+        if (!gXeMmio) gXeMmio = a->fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+        if (gXeMmio && gXeMmio->getLength() >= 0x80000) {
+            volatile xf_u8 *bar = (volatile xf_u8 *)gXeMmio->getVirtualAddress();
+            const int p = xf_pipe_find(bar, w, h, pitch);
+            if (p >= 0) (void)xf_sync_plane_fmt(bar, p, boot30 ? 1 : 0);
+        }
+    }
     IOLockUnlock(l);
 }
 // the accelerator stops: last frame into the boot framebuffer, boot framebuffer on the panel, surfaces let go

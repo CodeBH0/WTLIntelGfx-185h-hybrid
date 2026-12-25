@@ -287,6 +287,24 @@ static xf_u32 xf_write_fmt(struct xf *x, xf_u32 surf, int fmt30)
 	return xf_rd(x->bar, XF_FRMCOUNT(x->pipe));
 }
 
+/* Ensure PLANE_CTL pixel format matches fmt30 and arm PLANE_SURF on the next vblank (no address change). */
+static int xf_sync_plane_fmt(volatile xf_u8 *bar, int pipe, int fmt30)
+{
+	if (!bar || pipe < 0 || pipe >= 4)
+		return 0;
+	xf_u32 ctl = xf_rd(bar, XF_PLANE_CTL(pipe));
+	if (!(ctl & 0x80000000u))
+		return 0;
+	xf_u32 want_ctl = (ctl & ~(XF_PLANE_FMT_MASK | XF_PLANE_ORDER_RGBX)) |
+			  (fmt30 ? XF_PLANE_FMT_XRGB2101010 : XF_PLANE_FMT_XRGB8888);
+	if (want_ctl == ctl)
+		return 0;
+	xf_wr(bar, XF_PLANE_CTL(pipe), want_ctl);
+	xf_u32 surf = xf_rd(bar, XF_PLANE_SURF(pipe));
+	xf_wr(bar, XF_PLANE_SURF(pipe), surf);
+	return 1;
+}
+
 /* PLANE_SURF := surf (its low flag bits kept); returns the FRMCOUNT at the write */
 static xf_u32 xf_write(struct xf *x, xf_u32 surf)
 {

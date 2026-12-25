@@ -1987,7 +1987,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         }
     }
 #ifdef NMX_XEGFX
-    if (head == 4) nvXeFlipHome(dst30);   // <xeflip> the frame just copied is in the boot framebuffer: show that again
+    if (head == 4) {
+        __asm__ __volatile__("sfence" ::: "memory");
+        nvXeFlipHome(a, w, h, q.pitch, dst30);   // <xeflip> show boot FB and sync PLANE_CTL to dst30 after copy
+    }
 #endif
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
