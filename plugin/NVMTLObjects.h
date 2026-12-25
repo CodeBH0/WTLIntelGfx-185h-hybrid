@@ -318,7 +318,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLCommandQueue () { @public NSString *_label; } @end
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
 @interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; const void *_surfWaitedFast[64]; uint8_t _surfWaitedFastN; uint32_t _xeKinds;
-  NVMTLTexture *_tlRoot[4], *_tlSrc[4], *_tlShadow[4]; uint32_t _tlUseSeq[4], _tlUseClock; uint8_t _tlActiveN; NSMutableArray *_tlHeld;
+  NVMTLTexture *_tlRoot[4], *_tlSrc[4], *_tlShadow[4], *_tlTwin[4], *_tlTwinSrc[4]; uint32_t _tlUseSeq[4], _tlUseClock; uint8_t _tlActiveN; NSMutableArray *_tlHeld;
   uint32_t _tlSids[8]; uint16_t _tlSidWrites[8], _tlSidDraws[8];
   uint8_t _tlSidFirstEnc[8], _tlSidHeavy[8], _tlSidStarted[8], _tlSidCount;
   NVMTLTexture *_snapRoot[8], *_snapTex[8];

@@ -228,19 +228,27 @@ static inline int nvmtl_ic_release(nvmtl_ic *c, uintptr_t id, uint64_t now, nvmt
     return nvmtl_ic_release_ex(c, id, now, 0, 0, 0, 0, 0, 0, NULL, 0, NULL, gone);
 }
 
-static inline int nvmtl_ic_expire(nvmtl_ic *c, uint64_t now, uint64_t idle_ns, int all, nvmtl_ic_gone *out, int max)
+static inline int nvmtl_ic_expire_tiered(nvmtl_ic *c, uint64_t now, uint64_t idle_ns,
+                                         size_t small_bytes, uint64_t small_idle_ns,
+                                         int all, nvmtl_ic_gone *out, int max)
 {
     int n = 0;
     const int hw = (int)c->high_water;
     for (int i = 0; i < hw && n < max; i++) {
         nvmtl_ic_slot *e = &c->s[i];
         if (!e->id || e->refs) continue;
-        if (!(all || e->stale || (now >= e->idle_since && now - e->idle_since > idle_ns))) continue;
+        const uint64_t ttl = (small_idle_ns && e->need < small_bytes) ? small_idle_ns : idle_ns;
+        if (!(all || e->stale || (now >= e->idle_since && now - e->idle_since > ttl))) continue;
         c->total_bytes = c->total_bytes >= e->need ? c->total_bytes - e->need : 0;
         nvmtl_ic_fill_gone(&out[n++], e);
         nvmtl_ic_free_slot(c, i);
     }
     return n;
+}
+
+static inline int nvmtl_ic_expire(nvmtl_ic *c, uint64_t now, uint64_t idle_ns, int all, nvmtl_ic_gone *out, int max)
+{
+    return nvmtl_ic_expire_tiered(c, now, idle_ns, 0, 0, all, out, max);
 }
 
 static inline int nvmtl_ic_evict_budget(nvmtl_ic *c, size_t max_total_bytes, nvmtl_ic_gone *out, int max)

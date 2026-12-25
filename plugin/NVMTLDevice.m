@@ -229,6 +229,40 @@ NSSet<NSString *> *nvmtl_mtlb_extern_names(NSData *raw);
 - (id)newExternFunctionWithName:(NSString *)name;
 - (id)nvmtlAppleTwinOf:(id)lib;
 @end
+@interface NVMTLSurfCacheKey : NSObject {
+@public
+    uint32_t _sid, _plane, _w, _h;
+    NSUInteger _fmt, _ropt, _hash;
+    BOOL _fbo;
+}
+- (instancetype)initWithSid:(uint32_t)sid plane:(uint32_t)plane w:(uint32_t)w h:(uint32_t)h
+                        fmt:(NSUInteger)fmt ropt:(NSUInteger)ropt fbo:(BOOL)fbo;
+@end
+@implementation NVMTLSurfCacheKey
+static inline uint64_t nvmtl_surfkey_mix(uint64_t x) {
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 27; x *= 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+- (instancetype)initWithSid:(uint32_t)sid plane:(uint32_t)plane w:(uint32_t)w h:(uint32_t)h
+                        fmt:(NSUInteger)fmt ropt:(NSUInteger)ropt fbo:(BOOL)fbo {
+    if (!(self = [super init])) return nil;
+    _sid = sid; _plane = plane; _w = w; _h = h;
+    _fmt = fmt; _ropt = ropt; _fbo = fbo ? YES : NO;
+    const uint64_t h0 = ((uint64_t)sid << 32) ^ ((uint64_t)w << 16) ^ (uint64_t)h;
+    const uint64_t h1 = ((uint64_t)plane << 48) ^ ((uint64_t)fmt << 16) ^ ((uint64_t)ropt << 1) ^ (uint64_t)_fbo;
+    _hash = (NSUInteger)nvmtl_surfkey_mix(h0 ^ nvmtl_surfkey_mix(h1));
+    return self;
+}
+- (NSUInteger)hash { return _hash; }
+- (BOOL)isEqual:(id)other {
+    if (other == self) return YES;
+    if (!other || object_getClass(other) != object_getClass(self)) return NO;
+    NVMTLSurfCacheKey *o = (NVMTLSurfCacheKey *)other;
+    return _sid == o->_sid && _plane == o->_plane && _w == o->_w && _h == o->_h
+        && _fmt == o->_fmt && _ropt == o->_ropt && _fbo == o->_fbo;
+}
+@end
 static nvk_queue *nvmtl_device_queue(void) {
     static nvk_queue q; static int made = 0;
     if (!made) { if (nvmtl_vk_queue_create(&q)) { nvlog("device queue FAILED"); return NULL; } made = 1; }
@@ -1595,6 +1629,7 @@ static uint64_t nvmtl_ic_env_u64(const char *name, uint64_t def)
     char *end; const unsigned long long v = strtoull(e, &end, 10); return end == e ? def : v;
 }
 static void nvmtl_ic_expire_all_idle(void);
+static void nvmtl_ic_trim_budget(size_t max_bytes);
 static int nvmtl_ic_on(void)
 {
     static int env_on = -1;
@@ -1618,15 +1653,35 @@ static int nvmtl_ic_on(void)
     }
     return atomic_load_explicit(&hot_on, memory_order_relaxed);
 }
+static int nvmtl_ic2_on(void)
+{
+    if (nvmtl_vk_vendor() != 0x8086) return 0;
+    static _Atomic uint64_t next_check;
+    static _Atomic int hot_on;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t due = atomic_load_explicit(&next_check, memory_order_relaxed);
+    if (now >= due && atomic_compare_exchange_strong(&next_check, &due, now + 250000000ull)) {
+        const int on = nvmtl_ws_opt_on("ic2");
+        const int prev = atomic_exchange_explicit(&hot_on, on, memory_order_relaxed);
+        if (on != prev) {
+            nvlog("opt: host import cache v2 (budget+tiered-ttl+loop-evict) %s", on ? "ON" : "OFF");
+            if (!on) nvmtl_ic_trim_budget(512ull << 20);
+        }
+    }
+    return atomic_load_explicit(&hot_on, memory_order_relaxed);
+}
 static uint64_t nvmtl_ic_idle_ns(void) {
-    static uint64_t v; static dispatch_once_t o;
+    static int has_env, is_ws; static uint64_t env_ns; static dispatch_once_t o;
     dispatch_once(&o, ^{
         const char *pn = getprogname();
-        const uint64_t ws_ms = nvmtl_vk_vendor() == 0x8086 ? 15000 : 30000;
-        const uint64_t def_ms = (pn && strcmp(pn, "WindowServer") == 0) ? ws_ms : 750;
-        v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_IDLE_MS", def_ms) * 1000000ull;
+        is_ws = (pn && strcmp(pn, "WindowServer") == 0) ? 1 : 0;
+        const char *e = getenv("NVMTL_SURF_IMPORT_CACHE_IDLE_MS");
+        if (e && *e) { env_ns = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_IDLE_MS", 15000) * 1000000ull; has_env = 1; }
     });
-    return v;
+    if (has_env) return env_ns;
+    if (!is_ws) return 750000000ull;
+    if (nvmtl_vk_vendor() == 0x8086) return nvmtl_ic2_on() ? 30000000000ull : 15000000000ull;
+    return 30000000000ull;
 }
 static uint64_t nvmtl_ic_max_bytes(void)
 {
@@ -1640,14 +1695,18 @@ static uint64_t nvmtl_ic_max_bytes(void)
 }
 static size_t nvmtl_ic_budget_bytes(void)
 {
-    static size_t v; static dispatch_once_t o;
+    static int has_env, is_ws; static size_t env_b, ic2_b; static dispatch_once_t o;
     dispatch_once(&o, ^{
         const char *pn = getprogname();
-        const uint64_t ws_mb = nvmtl_vk_vendor() == 0x8086 ? 512 : 1024;
-        const uint64_t def_mb = (pn && strcmp(pn, "WindowServer") == 0) ? ws_mb : 128;
-        v = (size_t)(nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_BUDGET_MB", def_mb) << 20);
+        is_ws = (pn && strcmp(pn, "WindowServer") == 0) ? 1 : 0;
+        ic2_b = (nvmtl_vk_vram_bytes() >= (16ull << 30)) ? (1536ull << 20) : (1024ull << 20);
+        const char *e = getenv("NVMTL_SURF_IMPORT_CACHE_BUDGET_MB");
+        if (e && *e) { env_b = (size_t)(nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_BUDGET_MB", 512) << 20); has_env = 1; }
     });
-    return v;
+    if (has_env) return env_b;
+    if (!is_ws) return 128ull << 20;
+    if (nvmtl_vk_vendor() == 0x8086) return nvmtl_ic2_on() ? ic2_b : (512ull << 20);
+    return 1024ull << 20;
 }
 static void nvmtl_ic_destroy_all(nvmtl_ic_gone *gone, int n)
 {
@@ -1703,9 +1762,26 @@ static _Atomic uint64_t g_ic_next_expire;
 static __attribute__((noinline)) void nvmtl_ic_expire_now(void)
 {
     nvmtl_ic_gone gone[16];
+    const int ic2 = nvmtl_ic2_on();
+    const uint64_t idle_ns = nvmtl_ic_idle_ns();
     for (;;) {
         os_unfair_lock_lock(&g_ic_lock);
-        const int n = nvmtl_ic_expire(&g_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), nvmtl_ic_idle_ns(), 0, gone, 16);
+        const int n = ic2
+            ? nvmtl_ic_expire_tiered(&g_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), idle_ns,
+                                     256u << 10, 3000000000ull, 0, gone, 16)
+            : nvmtl_ic_expire(&g_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), idle_ns, 0, gone, 16);
+        os_unfair_lock_unlock(&g_ic_lock);
+        if (n <= 0) break;
+        nvmtl_ic_destroy_all(gone, n);
+        if (n < 16) break;
+    }
+}
+static __attribute__((noinline)) void nvmtl_ic_trim_budget(size_t max_bytes)
+{
+    nvmtl_ic_gone gone[16];
+    for (;;) {
+        os_unfair_lock_lock(&g_ic_lock);
+        const int n = nvmtl_ic_evict_budget(&g_ic, max_bytes, gone, 16);
         os_unfair_lock_unlock(&g_ic_lock);
         if (n <= 0) break;
         nvmtl_ic_destroy_all(gone, n);
@@ -1784,8 +1860,9 @@ static int nvmtl_ic_put_ex(nvk_buffer *b, uint32_t w, uint32_t h, uint32_t vkf, 
     else if (img && img->img) nvmtl_vk_image_destroy(img);
     if (r == 2) nvmtl_ic_destroy_all(&gone, 1);
     if (r) memset(b, 0, sizeof *b);
+    const uint64_t exp_int = nvmtl_ic2_on() ? 1000000000ull : 2000000000ull;
     uint64_t next_exp = atomic_load_explicit(&g_ic_next_expire, memory_order_relaxed);
-    if (now >= next_exp && atomic_compare_exchange_strong(&g_ic_next_expire, &next_exp, now + 2000000000ull))
+    if (now >= next_exp && atomic_compare_exchange_strong(&g_ic_next_expire, &next_exp, now + exp_int))
         nvmtl_ic_expire_now();
     return r != 0;
 }
@@ -1800,17 +1877,40 @@ static __attribute__((noinline)) int nvmtl_ic_insert_host_miss(IOSurfaceRef surf
                                                                const nvk_buffer *out)
 {
     nvmtl_ic_gone evicted = {0}, budget_gone[8]; uintptr_t evicted_id = 0; int nb = 0, inserted = 0;
+    const int ic2 = nvmtl_ic2_on();
     CFRetain(surf);
     os_unfair_lock_lock(&g_ic_lock);
     const size_t budget = nvmtl_ic_budget_bytes();
     if (alloc_size <= budget) {
-        nb = nvmtl_ic_evict_budget(&g_ic, budget - alloc_size, budget_gone, 8);
-        if (g_ic.total_bytes <= budget - alloc_size)
+        const size_t target = budget - alloc_size;
+        if (ic2) {
+            for (int iter = 0; iter < 8 && g_ic.total_bytes > target; iter++) {
+                nb = nvmtl_ic_evict_budget(&g_ic, target, budget_gone, 8);
+                if (!nb) break;
+                if (g_ic.total_bytes > target && iter < 7) {
+                    os_unfair_lock_unlock(&g_ic_lock);
+                    nvmtl_ic_destroy_all(budget_gone, nb);
+                    nb = 0;
+                    os_unfair_lock_lock(&g_ic_lock);
+                }
+            }
+        } else {
+            nb = nvmtl_ic_evict_budget(&g_ic, target, budget_gone, 8);
+        }
+        if (g_ic.total_bytes <= target)
             inserted = nvmtl_ic_insert(&g_ic, sid, 1, alloc_size, alloc_size, (void *)surf,
                                        (uintptr_t)out->buf, out, sizeof *out, &evicted, &evicted_id);
     }
+    const size_t cur_bytes = g_ic.total_bytes;
     os_unfair_lock_unlock(&g_ic_lock);
-    if (!inserted) CFRelease(surf);
+    if (!inserted) {
+        CFRelease(surf);
+        static _Atomic uint64_t skip_n;
+        const uint64_t sn = atomic_fetch_add_explicit(&skip_n, 1, memory_order_relaxed) + 1;
+        if (!(sn & (sn - 1)))
+            nvlog("host-ic: insert skipped #%llu (sid=%u alloc=%zu total=%zu budget=%zu ic2=%d)",
+                  (unsigned long long)sn, sid, alloc_size, cur_bytes, budget, ic2);
+    }
     if (evicted_id) nvmtl_ic_destroy_all(&evicted, 1);
     if (nb) nvmtl_ic_destroy_all(budget_gone, nb);
     return inserted;
@@ -1846,8 +1946,12 @@ static __attribute__((noinline)) int nvmtl_ic_get_host_ex(IOSurfaceRef surf, voi
         if (!nvmtl_ic_put_ex(out, w, h, vkf, a8, stex, row, drop_img))
             nvmtl_vk_buffer_destroy_surface(out, surf);
     }
-    if (nvmtl_vk_surface_host_import(base, alloc_size, out)) return -1;
-    atomic_fetch_add(&gProbeIcMiss2, 1);
+    { const uint64_t _t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      if (nvmtl_vk_surface_host_import(base, alloc_size, out)) return -1;
+      atomic_fetch_add(&gProbeIcMiss2, 1);
+      const uint64_t _d = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _t0;
+      atomic_fetch_add(&gProbeImportNs, _d);
+      if (_d > 2000000ull) { extern void nvmtl_probe_slow(const char *, uint64_t); nvmtl_probe_slow("import", _d); } }
     (void)nvmtl_ic_insert_host_miss(surf, sid, alloc_size, out);
     return 0;
 }
@@ -1958,6 +2062,33 @@ static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage) 
     return usage;
 }
 
+static int nvmtl_opt_nobusy_on(void) {
+    if (nvmtl_vk_vendor() != 0x8086) return 0;
+    static _Atomic uint64_t next_check;
+    static _Atomic int hot_on;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t due = atomic_load_explicit(&next_check, memory_order_relaxed);
+    if (now >= due && atomic_compare_exchange_strong(&next_check, &due, now + 250000000ull)) {
+        const int on = nvmtl_ws_opt_on("nobusy");
+        const int prev = atomic_exchange_explicit(&hot_on, on, memory_order_relaxed);
+        if (on != prev) nvlog("opt: skip dead hostImg nvmtl_busy_foreign %s", on ? "ON" : "OFF");
+    }
+    return atomic_load_explicit(&hot_on, memory_order_relaxed);
+}
+static int nvmtl_opt_surfkey_on(void) {
+    if (nvmtl_vk_vendor() != 0x8086) return 0;
+    static _Atomic uint64_t next_check;
+    static _Atomic int hot_on;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t due = atomic_load_explicit(&next_check, memory_order_relaxed);
+    if (now >= due && atomic_compare_exchange_strong(&next_check, &due, now + 250000000ull)) {
+        const int on = nvmtl_ws_opt_on("surfkey");
+        const int prev = atomic_exchange_explicit(&hot_on, on, memory_order_relaxed);
+        if (on != prev) nvlog("opt: hashed surface cache key %s", on ? "ON" : "OFF");
+    }
+    return atomic_load_explicit(&hot_on, memory_order_relaxed);
+}
+
 static char nvmtl_surface_cache_key;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
     NSMapTable *cache;
@@ -1989,7 +2120,15 @@ extern _Atomic uint64_t gProbeTexWrap, gProbeViewHit, gProbeImports, gProbeIcHit
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
-    NSArray *key = surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(d.pixelFormat), @(t->_ropt), @(t->_fbo)] : nil;
+    id key = nil;
+    if (surf) {
+        const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
+        if (nvmtl_opt_surfkey_on())
+            key = [[NVMTLSurfCacheKey alloc] initWithSid:sid plane:(uint32_t)plane w:(uint32_t)w h:(uint32_t)h
+                                                     fmt:d.pixelFormat ropt:t->_ropt fbo:t->_fbo];
+        else
+            key = @[@(sid), @(plane), @(w), @(h), @(d.pixelFormat), @(t->_ropt), @(t->_fbo)];
+    }
     NVMTLTexture *backing = nil;
     if (key) {
         @synchronized(self) {
@@ -2013,7 +2152,7 @@ extern _Atomic uint64_t gProbeTexWrap, gProbeViewHit, gProbeImports, gProbeIcHit
                                    (d.usage & MTLTextureUsageRenderTarget) != 0)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
-    t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; t->_clientWritten = nvmtl_busy_foreign(surf, plane) != 0; t->_i.hz_surf_id = (uint32_t)IOSurfaceGetID(surf); }
+    t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; t->_clientWritten = (t->_hostImg && nvmtl_opt_nobusy_on()) ? NO : (nvmtl_busy_foreign(surf, plane) != 0); t->_i.hz_surf_id = (uint32_t)IOSurfaceGetID(surf); }
     t->_plane = plane;
     t->_fmt = d.pixelFormat;
     t->_stex = t->_i.storage == 1;

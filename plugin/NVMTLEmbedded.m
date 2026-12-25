@@ -79,8 +79,13 @@ uint64_t nvmtl_resid_for_texture(id t)
         return nvmtl_resid_assign(t, 0, ts);
     }
     void *sample = [x nvsampleview];
+    if (sample) nvmtl_vk_view_pin_global(sample);
     const uint32_t slot = nvmtl_vk_bindless_put(sample);
-    if (slot) nvmtl_vk_bindless_put_storage(slot, x->_stex ? [x nvview] : NULL);
+    if (slot) {
+        void *sv = x->_stex ? [x nvview] : NULL;
+        if (sv) nvmtl_vk_view_pin_global(sv);
+        nvmtl_vk_bindless_put_storage(slot, sv);
+    }
     else nvmtl_resid_no_slot(x, sample ? "heap full, or no heap in this process" : "the image has no sample view");
     return nvmtl_resid_assign(t, 0, slot);
 }

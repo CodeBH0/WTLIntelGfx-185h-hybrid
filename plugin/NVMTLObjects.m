@@ -887,6 +887,7 @@ static int nvmtl_res2_move(NVMTLTexture *t, int to_sys) {
                     // the old image is freed below, and a kernel writing through a stale binding 2 stored into freed memory
                     const uint32_t slot = (uint32_t)(t->_resid & 0xffffffffu);
                     nvmtl_vk_bindless_rewrite(slot, t->_i.view);
+                    if (t->_i.view) nvmtl_vk_view_pin_global(t->_i.view);
                     nvmtl_vk_bindless_put_storage(slot, t->_stex ? [t nvview] : NULL);
                 }
                 if (gRes2Batching) { nvmtl_res2_pend(t, &old); held = 1; }
@@ -4329,10 +4330,16 @@ static inline BOOL nvmtl_tile_alias(NVMTLTexture *tex, NVMTLTexture *root) {
     return other == root || (other->_surf && root->_surf && other->_plane == root->_plane &&
                              IOSurfaceGetID(other->_surf) == IOSurfaceGetID(root->_surf));
 }
+static inline BOOL nvmtl_tl_srgb_pair(MTLPixelFormat a, MTLPixelFormat b) {
+    return (a == MTLPixelFormatBGRA8Unorm && b == MTLPixelFormatBGRA8Unorm_sRGB) ||
+           (a == MTLPixelFormatBGRA8Unorm_sRGB && b == MTLPixelFormatBGRA8Unorm);
+}
+static BOOL nvmtl_tlopt_on(void);
+static NVMTLTexture *nvmtl_tileload_twin_view(NVMTLCommandBuffer *cb, int slot, NVMTLTexture *orig);
 static inline int nvmtl_tl_find_shadow(NVMTLCommandBuffer *cb, NVMTLTexture *tex) {
     if (!cb || !cb->_tlActiveN || !tex) return -1;
     for (int i = 0; i < NVMTL_TL_ACTIVE; i++)
-        if (cb->_tlShadow[i] == tex) return i;
+        if (cb->_tlShadow[i] && (cb->_tlShadow[i] == tex || cb->_tlTwin[i] == tex)) return i;
     return -1;
 }
 static inline int nvmtl_tl_find_root(NVMTLCommandBuffer *cb, NVMTLTexture *root) {
@@ -4528,6 +4535,25 @@ static inline BOOL nvmtl_snap_slot_used(const nvk_pipeline *p, uint32_t stage, u
         return NO;
     for (unsigned j = 1; j < NVMTL_NCOL; j++) if (_pass.col[j]) return NO;
     return YES;
+}
+- (NVMTLTexture *)nvmtlFbLoopTex:(NVMTLTexture *)nt targetRoot:(NVMTLTexture *)tRoot {
+    if (!_target || !nt || !tRoot) return nil;
+    if (nt->_stex || (nt->_usage & MTLTextureUsageShaderWrite) || nt->_hasSwz || nt->_tbView ||
+        nt->_baseLevel || nt->_baseSlice || _target->_hasSwz || _target->_tbView ||
+        _target->_baseLevel || _target->_baseSlice || _pass.ds || _resolve ||
+        _pass.col_level[0] || _pass.col_layer[0] || !_pass.col[0] ||
+        _pass.col[0]->samples > 1 || _pass.col[0]->layers > 1 || _pass.col[0]->mips > 1 ||
+        _pass.col[0]->mtl_type == 7 || nt.width != _target.width || nt.height != _target.height)
+        return nil;
+    for (unsigned j = 1; j < NVMTL_NCOL; j++) if (_pass.col[j]) return nil;
+    if (nt.pixelFormat == _target.pixelFormat) return _target;
+    if (!nvmtl_tlopt_on() || !nvmtl_tl_srgb_pair(nt.pixelFormat, _target.pixelFormat)) return nil;
+    int tlIdx = nvmtl_tl_find_shadow(_cb, _target);
+    if (tlIdx >= 0) {
+        if (nt.pixelFormat == _cb->_tlShadow[tlIdx].pixelFormat) return _cb->_tlShadow[tlIdx];
+        return nvmtl_tileload_twin_view(_cb, tlIdx, nt);
+    }
+    return nt;
 }
 - (NVMTLTexture *)nvmtlEnsureSelfSnap:(NVMTLTexture *)nt targetRoot:(NVMTLTexture *)tRoot {
     if (!nvmtl_self_snap_on() || ![self nvmtlSelfSampleEligible:nt targetRoot:tRoot]) return nil;
@@ -4760,17 +4786,25 @@ static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if
     if (slotIdx < 0 || slotIdx >= NVMTL_TL_ACTIVE || !_cb->_tlShadow[slotIdx]) return NO;
     NVMTLTexture *original = _cb->_tlSrc[slotIdx];
     NVMTLTexture *shadow = _cb->_tlShadow[slotIdx];
+    NVMTLTexture *twin = _cb->_tlTwin[slotIdx];
+    NVMTLTexture *twinSrc = _cb->_tlTwinSrc[slotIdx];
+    const BOOL targetWasTwin = (twin && _target == twin);
     if (_fbLoop) { nvmtl_vk_cmd_clear_fbloop_slots(&_cb->_c); _fbLoop = NO; _fbLoopDirty = NO; }
     if (copy) nvmtl_tileload_flush_slot(_cb, slotIdx);
     else {
         if (_cb->_c.cb && shadow)
             nvmtl_vk_cmd_replace_texture_view(&_cb->_c, nvmtl_tex_sampleview(shadow), original ? nvmtl_tex_sampleview(original) : NULL);
+        if (_cb->_c.cb && twin)
+            nvmtl_vk_cmd_replace_texture_view(&_cb->_c, nvmtl_tex_sampleview(twin),
+                twinSrc ? nvmtl_tex_sampleview(twinSrc) : (original ? nvmtl_tex_sampleview(original) : NULL));
         _cb->_tlShadow[slotIdx] = nil; _cb->_tlSrc[slotIdx] = nil; _cb->_tlRoot[slotIdx] = nil;
+        _cb->_tlTwin[slotIdx] = nil; _cb->_tlTwinSrc[slotIdx] = nil;
         if (_cb->_tlActiveN) _cb->_tlActiveN--;
         nvmtl_cb_snap_invalidate(_cb, NO);
         _snapClearedForPass = NO;
         if (_snap) _snapSyncPending = YES;
     }
+    if (targetWasTwin && twinSrc) original = twinSrc;
     nvk_image *im = nvmtl_tex_nvi(original);
     int a8 = 0;
     uint32_t fmt = nvmtl_tex_attach_vkfmt(original, &a8);
@@ -5664,12 +5698,21 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 - (NVMTLTexture *)nvmtlTileSample:(NVMTLTexture *)nt slot:(int)slotIdx {
     if (slotIdx < 0 || slotIdx >= NVMTL_TL_ACTIVE || !_cb->_tlShadow[slotIdx]) return nt;
     NVMTLTexture *shadow = _cb->_tlShadow[slotIdx];
-    BOOL feedback = _target == shadow;
+    BOOL feedback = (_target == shadow || (_cb->_tlTwin[slotIdx] && _target == _cb->_tlTwin[slotIdx]));
     if (!feedback && !nt->_stex && !(nt->_usage & MTLTextureUsageShaderWrite) &&
-        !nt->_hasSwz && !nt->_tbView && nt.pixelFormat == shadow.pixelFormat &&
+        !nt->_hasSwz && !nt->_tbView &&
         !nt->_baseLevel && !nt->_baseSlice && nt.width == shadow.width && nt.height == shadow.height) {
-        _cb->_tlUseSeq[slotIdx] = ++_cb->_tlUseClock;
-        return shadow;
+        if (nt.pixelFormat == shadow.pixelFormat) {
+            _cb->_tlUseSeq[slotIdx] = ++_cb->_tlUseClock;
+            return shadow;
+        }
+        if (nvmtl_tlopt_on() && nvmtl_tl_srgb_pair(nt.pixelFormat, shadow.pixelFormat)) {
+            NVMTLTexture *tw = nvmtl_tileload_twin_view(_cb, slotIdx, nt);
+            if (tw) {
+                _cb->_tlUseSeq[slotIdx] = ++_cb->_tlUseClock;
+                return tw;
+            }
+        }
     }
 
     // A copy must be outside the render pass. Preserve all live attachments on resume.
@@ -5709,10 +5752,11 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvlog("setVertexTexture: nil at index %lu", (unsigned long)i); return;
     }
     BOOL selfSnapped = NO, fbBound = NO;
+    NVMTLTexture *fbTex = nil;
     if (_target) {
         NVMTLTexture *tRoot = nvmtl_tl_root_for_target(_cb, _target);
         if (nvmtl_tile_alias(nt, tRoot)) {
-            if (nvmtl_fbloop_on() && !_snap && [self nvmtlSelfSampleEligible:nt targetRoot:tRoot]) {
+            if (nvmtl_fbloop_on() && !_snap && (fbTex = [self nvmtlFbLoopTex:nt targetRoot:tRoot]) != nil) {
                 _fbLoop = YES;
                 if (_begun) _fbLoopDirty = YES;
                 fbBound = YES;
@@ -5731,8 +5775,8 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         _vSnapMask &= ~(1ull << i);
     }
     if (fbBound) {
-        nvmtl_retain_resource(_cb, _target);
-        if (nvmtl_vk_bind_texture_view_fbloop(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nvmtl_tex_sampleview(_target)))
+        nvmtl_retain_resource(_cb, fbTex);
+        if (nvmtl_vk_bind_texture_view_fbloop(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nvmtl_tex_sampleview(fbTex)))
             nvlog("setVertexTexture(fbloop): bind FAILED");
         return;
     }
@@ -5810,10 +5854,11 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvlog("setFragmentTexture: nil at index %lu", (unsigned long)i); return;
     }
     BOOL selfSnapped = NO, fbBound = NO;
+    NVMTLTexture *fbTex = nil;
     if (_target) {
         NVMTLTexture *tRoot = nvmtl_tl_root_for_target(_cb, _target);
         if (nvmtl_tile_alias(nt, tRoot)) {
-            if (nvmtl_fbloop_on() && !_snap && [self nvmtlSelfSampleEligible:nt targetRoot:tRoot]) {
+            if (nvmtl_fbloop_on() && !_snap && (fbTex = [self nvmtlFbLoopTex:nt targetRoot:tRoot]) != nil) {
                 _fbLoop = YES;
                 if (_begun) _fbLoopDirty = YES;
                 fbBound = YES;
@@ -5832,8 +5877,8 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         _fSnapMask &= ~(1ull << i);
     }
     if (fbBound) {
-        nvmtl_retain_resource(_cb, _target);
-        if (nvmtl_vk_bind_texture_view_fbloop(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nvmtl_tex_sampleview(_target)))
+        nvmtl_retain_resource(_cb, fbTex);
+        if (nvmtl_vk_bind_texture_view_fbloop(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nvmtl_tex_sampleview(fbTex)))
             nvlog("setFragmentTexture(fbloop): bind FAILED");
         return;
     }
@@ -6439,6 +6484,7 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     int idx = nvmtl_tl_find_alias(_cb, (NVMTLTexture *)r);
     if (idx < 0) return;
     NVMTLTexture *shadow = _cb->_tlShadow[idx];
+    const BOOL targetIsShadow = (_target == shadow || (_cb->_tlTwin[idx] && _target == _cb->_tlTwin[idx]));
     if (_begun) {
         uint32_t keep = 0;
         for (unsigned j = 0; j < _passSig.ncol; ++j)
@@ -6452,13 +6498,13 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
         _pass.load = (_pass.load & ~NVMTL_DISCARD_ALL) | keep;
         _load = (_load & ~NVMTL_DISCARD_ALL) | keep;
         _visPending = visibility;
-        if (_target == shadow) {
+        if (targetIsShadow) {
             if (![self nvmtlRestoreTileTarget:idx copy:YES]) return;
         } else nvmtl_tileload_flush_slot(_cb, idx);
         nvmtl_hz_restart_barrier(&_cb->_c, 1);
         NVMTLRenderPipelineState *pipeline = _ps;
         if (pipeline) { [self setRenderPipelineState:pipeline]; if (!_begun) [self nvmtlBeginPassNow]; }
-    } else if (_target == shadow) {
+    } else if (targetIsShadow) {
         (void)[self nvmtlRestoreTileTarget:idx copy:(_pass.load & NVMTL_LOAD_COLOUR(0)) != 0];
     } else {
         nvmtl_tileload_flush_slot(_cb, idx);
@@ -9046,6 +9092,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 #define NVMTL_TILELOAD_SLOTS 12
 typedef struct {
     __strong NVMTLTexture *tex;
+    __strong NVMTLTexture *twin;
     uint32_t w, h, fmt;
     uint64_t last_use;
     BOOL in_use;
@@ -9053,7 +9100,7 @@ typedef struct {
 static os_unfair_lock g_tl_lock = OS_UNFAIR_LOCK_INIT;
 static nvmtl_tl_slot_t g_tl_pool[NVMTL_TILELOAD_SLOTS];
 static uint64_t g_tl_pool_clock;
-static _Atomic unsigned g_tl_hits, g_tl_reuses, g_tl_flushes, g_tl_copyins, g_tl_clear_hits;
+static _Atomic unsigned g_tl_hits, g_tl_reuses, g_tl_flushes, g_tl_copyins, g_tl_clear_hits, g_tl_twin_hits;
 
 static void nvmtl_tileload_drain_idle(void) {
     NSMutableArray *drop = nil;
@@ -9062,11 +9109,74 @@ static void nvmtl_tileload_drain_idle(void) {
         if (g_tl_pool[i].tex && !g_tl_pool[i].in_use) {
             if (!drop) drop = [NSMutableArray new];
             [drop addObject:g_tl_pool[i].tex];
-            g_tl_pool[i].tex = nil; g_tl_pool[i].w = g_tl_pool[i].h = g_tl_pool[i].fmt = 0; g_tl_pool[i].last_use = 0;
+            if (g_tl_pool[i].twin) [drop addObject:g_tl_pool[i].twin];
+            g_tl_pool[i].tex = nil; g_tl_pool[i].twin = nil; g_tl_pool[i].w = g_tl_pool[i].h = g_tl_pool[i].fmt = 0; g_tl_pool[i].last_use = 0;
         }
     }
     os_unfair_lock_unlock(&g_tl_lock);
     (void)drop;
+}
+static BOOL nvmtl_tlopt_on(void) {
+    static BOOL isWS, probeOn;
+    static _Atomic uint64_t nextPoll;
+    static _Atomic int wsOn;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *pn = getprogname();
+        isWS = (pn && !strcmp(pn, "WindowServer") && nvmtl_vk_vendor() == 0x8086);
+        const char *flag = getenv("XEGFX_MTL_TILELOAD_TEST");
+        if (!flag) flag = getenv("NVMTL_TILELOAD_TEST");
+        const char *opt = getenv("XEGFX_MTL_TLOPT");
+        if (!opt) opt = getenv("NVMTL_TLOPT");
+        probeOn = (!isWS && nvmtl_vk_vendor() == 0x8086 && flag && !strcmp(flag, "1") && !(opt && opt[0] == '0'));
+    });
+    if (probeOn) return YES;
+    if (!isWS) return NO;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    uint64_t due = atomic_load_explicit(&nextPoll, memory_order_relaxed);
+    if (now >= due && atomic_compare_exchange_strong(&nextPoll, &due, now + 250000000ull)) {
+        const int on = nvmtl_ws_opt_on("tlopt");
+        const int prev = atomic_exchange_explicit(&wsOn, on, memory_order_relaxed);
+        if (on != prev) nvlog("opt: tlopt %s (twin_hits=%u)", on ? "ON" : "OFF",
+                              atomic_load_explicit(&g_tl_twin_hits, memory_order_relaxed));
+    }
+    return atomic_load_explicit(&wsOn, memory_order_relaxed) != 0;
+}
+static NVMTLTexture *nvmtl_tileload_twin_view(NVMTLCommandBuffer *cb, int slot, NVMTLTexture *orig) {
+    if (!cb || slot < 0 || slot >= NVMTL_TL_ACTIVE || !cb->_tlShadow[slot] || !orig) return nil;
+    NVMTLTexture *sh = cb->_tlShadow[slot];
+    MTLPixelFormat want = orig.pixelFormat;
+    if (!nvmtl_tl_srgb_pair(want, sh.pixelFormat)) return nil;
+    if (cb->_tlTwin[slot] && cb->_tlTwin[slot].pixelFormat == want) {
+        if (!cb->_tlTwinSrc[slot]) cb->_tlTwinSrc[slot] = orig;
+        return cb->_tlTwin[slot];
+    }
+    NVMTLTexture *tw = nil;
+    os_unfair_lock_lock(&g_tl_lock);
+    for (int i = 0; i < NVMTL_TILELOAD_SLOTS; i++) {
+        if (g_tl_pool[i].tex == sh && g_tl_pool[i].twin && g_tl_pool[i].twin.pixelFormat == want) {
+            tw = g_tl_pool[i].twin;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_tl_lock);
+    if (!tw) {
+        tw = (NVMTLTexture *)[sh newTextureViewWithPixelFormat:want];
+        if (!tw) return nil;
+        os_unfair_lock_lock(&g_tl_lock);
+        for (int i = 0; i < NVMTL_TILELOAD_SLOTS; i++) {
+            if (g_tl_pool[i].tex == sh) {
+                if (!g_tl_pool[i].twin) g_tl_pool[i].twin = tw;
+                else tw = g_tl_pool[i].twin;
+                break;
+            }
+        }
+        os_unfair_lock_unlock(&g_tl_lock);
+    }
+    cb->_tlTwin[slot] = tw;
+    cb->_tlTwinSrc[slot] = orig;
+    atomic_fetch_add_explicit(&g_tl_twin_hits, 1, memory_order_relaxed);
+    return tw;
 }
 // The display pipe and compositor share a queue and the same display IOSurface IDs.
 // Track up to 8 large candidate targets per CB and keep composite history separate from
@@ -9074,7 +9184,7 @@ static void nvmtl_tileload_drain_idle(void) {
 typedef struct {
     uint32_t sid;
     uint16_t comp_writes, comp_draws;
-    uint8_t comp_heavy, n1_heavy, multi_surf;
+    uint8_t comp_heavy, comp_first_enc, n1_heavy, multi_surf;
     uint64_t comp_stamp, light_stamp;
 } nvmtl_tl_history;
 static nvmtl_tl_history g_tl_history[128];
@@ -9104,17 +9214,19 @@ static BOOL nvmtl_tileload_candidate(NVMTLCommandBuffer *cb, NVMTLTexture *root,
     const nvmtl_tl_history h = g_tl_history[sid % 128];
     os_unfair_lock_unlock(&g_tl_lock);
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const BOOL tlOpt = nvmtl_tlopt_on();
     const BOOL histFresh = (h.sid == sid && now >= h.comp_stamp && now - h.comp_stamp < 500000000ull);
-    const BOOL histHeavy = histFresh && (h.comp_writes >= 5);
+    const BOOL histHeavy = histFresh && (h.comp_writes >= 5 || (tlOpt && h.comp_heavy && !h.comp_first_enc && h.comp_writes >= 2));
     const BOOL recentLight = (h.sid == sid && h.light_stamp && now >= h.light_stamp && now - h.light_stamp < 1000000000ull);
     const BOOL isComp = (cb->_nEnc >= 2) || (cb->_label && [cb->_label containsString:@"coreanimation"]);
     const BOOL curHeavy = (cb->_tlSidWrites[slot] >= 5 && cb->_tlSidDraws[slot] >= 2);
     if (isComp) return histHeavy || curHeavy;
-    return (histHeavy && h.n1_heavy && !h.multi_surf && !recentLight) || curHeavy;
+    return (histHeavy && h.n1_heavy && (tlOpt || !h.multi_surf) && !recentLight) || curHeavy;
 }
 static void nvmtl_tileload_note(NVMTLCommandBuffer *cb) {
     if (!cb->_tlSidCount) return;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const BOOL tlOpt = nvmtl_tlopt_on();
     os_unfair_lock_lock(&g_tl_lock);
     for (uint8_t k = 0; k < cb->_tlSidCount && k < 8; k++) {
         const uint32_t sid = cb->_tlSids[k];
@@ -9131,12 +9243,17 @@ static void nvmtl_tileload_note(NVMTLCommandBuffer *cb) {
         if (isLightSingle) {
             e->light_stamp = now;
         } else {
-            e->comp_writes = w;
-            e->comp_draws = dr;
-            e->comp_heavy = hv;
-            e->n1_heavy = (cb->_tlSidFirstEnc[k] && w >= 5) ? 1 : 0;
-            e->multi_surf = (cb->_tlSidCount >= 2 && cb->_tlSidFirstEnc[k]) ? 1 : 0;
-            e->comp_stamp = now;
+            const BOOL prevFresh = (e->comp_stamp && now >= e->comp_stamp && now - e->comp_stamp < 500000000ull);
+            const BOOL prevHeavy = prevFresh && (e->comp_writes >= 5 || (tlOpt && e->comp_heavy && !e->comp_first_enc && e->comp_writes >= 2));
+            if (!(tlOpt && w == 1 && !hv && prevHeavy)) {
+                e->comp_writes = w;
+                e->comp_draws = dr;
+                e->comp_heavy = hv;
+                e->comp_first_enc = cb->_tlSidFirstEnc[k];
+                e->n1_heavy = (cb->_tlSidFirstEnc[k] && w >= 5) ? 1 : 0;
+                e->multi_surf = (cb->_tlSidCount >= 2 && cb->_tlSidFirstEnc[k]) ? 1 : 0;
+                e->comp_stamp = now;
+            }
         }
     }
     os_unfair_lock_unlock(&g_tl_lock);
@@ -9232,12 +9349,15 @@ static NVMTLTexture *nvmtl_tileload_acquire(NVMTLCommandBuffer *cb, id<MTLDevice
     if (!picked && slot >= 0) {
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
         td.storageMode = MTLStorageModePrivate;
-        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
         NVMTLTexture *fresh = (NVMTLTexture *)[dev newTextureWithDescriptor:td];
+        NVMTLTexture *evictedTwin = nil;
         os_unfair_lock_lock(&g_tl_lock);
         if (fresh) {
             evicted = g_tl_pool[slot].tex;
+            evictedTwin = g_tl_pool[slot].twin;
             g_tl_pool[slot].tex = fresh;
+            g_tl_pool[slot].twin = nil;
             g_tl_pool[slot].w = (uint32_t)w;
             g_tl_pool[slot].h = (uint32_t)h;
             g_tl_pool[slot].fmt = (uint32_t)fmt;
@@ -9248,7 +9368,7 @@ static NVMTLTexture *nvmtl_tileload_acquire(NVMTLCommandBuffer *cb, id<MTLDevice
             g_tl_pool[slot].in_use = NO;
         }
         os_unfair_lock_unlock(&g_tl_lock);
-        (void)evicted;
+        (void)evicted; (void)evictedTwin;
     }
     if (picked) {
         if (!cb->_tlHeld) cb->_tlHeld = [NSMutableArray new];
@@ -9261,11 +9381,17 @@ void nvmtl_tileload_flush_slot(NVMTLCommandBuffer *cb, int slot) {
     NVMTLTexture *sh = cb->_tlShadow[slot];
     NVMTLTexture *src = cb->_tlSrc[slot];
     NVMTLTexture *root = cb->_tlRoot[slot];
+    NVMTLTexture *tw = cb->_tlTwin[slot];
+    NVMTLTexture *twSrc = cb->_tlTwinSrc[slot];
     void *shView = nvmtl_tex_sampleview(sh);
     void *srcView = src ? nvmtl_tex_sampleview(src) : NULL;
+    void *twView = tw ? nvmtl_tex_sampleview(tw) : NULL;
+    void *twSrcView = twSrc ? nvmtl_tex_sampleview(twSrc) : srcView;
     if (cb->_cbError) {
         if (cb->_c.cb && shView) nvmtl_vk_cmd_replace_texture_view(&cb->_c, shView, srcView);
+        if (cb->_c.cb && twView) nvmtl_vk_cmd_replace_texture_view(&cb->_c, twView, twSrcView);
         cb->_tlRoot[slot] = nil; cb->_tlSrc[slot] = nil; cb->_tlShadow[slot] = nil;
+        cb->_tlTwin[slot] = nil; cb->_tlTwinSrc[slot] = nil;
         if (cb->_tlActiveN) cb->_tlActiveN--;
         return;
     }
@@ -9281,12 +9407,15 @@ void nvmtl_tileload_flush_slot(NVMTLCommandBuffer *cb, int slot) {
         if (root) nvmtl_surf_dirty(cb, root);
     }
     if (cb->_c.cb && shView) nvmtl_vk_cmd_replace_texture_view(&cb->_c, shView, srcView);
+    if (cb->_c.cb && twView) nvmtl_vk_cmd_replace_texture_view(&cb->_c, twView, twSrcView);
     if (!copied && !cb->_cbError)
         cb->_cbError = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
             userInfo:@{NSLocalizedDescriptionKey: @"Tileload copy-out failed"}];
     cb->_tlRoot[slot] = nil;
     cb->_tlSrc[slot] = nil;
     cb->_tlShadow[slot] = nil;
+    cb->_tlTwin[slot] = nil;
+    cb->_tlTwinSrc[slot] = nil;
     if (cb->_tlActiveN) cb->_tlActiveN--;
 }
 void nvmtl_tileload_flush(NVMTLCommandBuffer *cb) {
@@ -9301,7 +9430,7 @@ void nvmtl_tileload_release_cb(NVMTLCommandBuffer *cb) {
     for (NVMTLTexture *held in cb->_tlHeld) {
         for (int i = 0; i < NVMTL_TILELOAD_SLOTS; i++) {
             if (g_tl_pool[i].tex == held) {
-                if (cb->_cbError) g_tl_pool[i].tex = nil;
+                if (cb->_cbError) { g_tl_pool[i].tex = nil; g_tl_pool[i].twin = nil; }
                 g_tl_pool[i].in_use = NO;
                 break;
             }
@@ -9313,6 +9442,8 @@ void nvmtl_tileload_release_cb(NVMTLCommandBuffer *cb) {
         cb->_tlRoot[i] = nil;
         cb->_tlSrc[i] = nil;
         cb->_tlShadow[i] = nil;
+        cb->_tlTwin[i] = nil;
+        cb->_tlTwinSrc[i] = nil;
         cb->_tlUseSeq[i] = 0;
     }
     cb->_tlActiveN = 0;
@@ -9401,13 +9532,19 @@ void nvmtl_tileload_release_cb(NVMTLCommandBuffer *cb) {
     e->_tlSlot1 = tlSlot1;
     if (_tlActiveN) {
         int match = tlEligible ? nvmtl_tl_find_root(self, t0Root) : -1;
-        if (match >= 0 && t0.pixelFormat == _tlShadow[match].pixelFormat) {
+        NVMTLTexture *matchTex = nil;
+        if (match >= 0) {
+            if (t0.pixelFormat == _tlShadow[match].pixelFormat) matchTex = _tlShadow[match];
+            else if (nvmtl_tlopt_on() && nvmtl_tl_srgb_pair(t0.pixelFormat, _tlShadow[match].pixelFormat))
+                matchTex = nvmtl_tileload_twin_view(self, match, t0);
+        }
+        if (matchTex) {
             // Same target already shadowed in this CB: zero copy-in, zero copy-out!
             d = [d copy];
             ca0 = d.colorAttachments[0];
             if (ca0.loadAction == MTLLoadActionDontCare) ca0.loadAction = MTLLoadActionLoad;
-            ca0.texture = _tlShadow[match];
-            t0 = _tlShadow[match];
+            ca0.texture = matchTex;
+            t0 = matchTex;
             _tlUseSeq[match] = ++_tlUseClock;
             tileLoadUsed = YES;
             atomic_fetch_add_explicit(&g_tl_reuses, 1, memory_order_relaxed);

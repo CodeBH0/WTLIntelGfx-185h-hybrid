@@ -548,6 +548,7 @@ int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t
 int nvmtl_vk_image_create_private_target(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips,
                                          int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out);
 int nvmtl_vk_ipark_put(nvk_image *img);
+void nvmtl_vk_view_pin_global(void *view);
 void nvmtl_vk_cmd_tex_barrier(nvk_cmdbuf *c);
 void nvmtl_vk_cmd_fbloop_barrier(nvk_cmdbuf *c);
 typedef struct { void *mem; void *map; size_t size; uint32_t memtype; int host_visible; } nvk_heap;

@@ -30,6 +30,9 @@ VMSTAT_EVERY = 5           # seconds between vm_stat class snapshots
 RSS_EVERY = 30             # seconds between top-RSS snapshots
 LOWMEM_PAGES = 150000      # ~600 MB: below this log RSS more often
 LOWMEM_RSS_EVERY = 5       # ... but still not every second, the sysctl line is already 1 Hz
+WS_TUNE_EVERY = 5          # seconds between WindowServer GuC HIGH PID & nc_reuse checks
+NC_REUSE_TARGET = 256      # 1 MiB non-contiguous shmem backing reuse pool (256 MiB max; drains on lowmem)
+NO_AUTO_TUNE = "/private/var/run/xegfx-no-auto-tune"
 
 libc = ctypes.CDLL("libc.dylib", use_errno=True)
 libc.sysctlbyname.restype = ctypes.c_int
@@ -185,6 +188,18 @@ def top_rss(n=8):
     return " ".join("%s:%dM/%d" % (os.path.basename(c.replace(" ", "_"))[:28], r // 1024, p) for r, p, c in rows[:n])
 
 
+def ws_pid():
+    out = run(["/usr/bin/pgrep", "-x", "WindowServer"], timeout=3).strip().splitlines()
+    for line in out:
+        try:
+            pid = int(line.strip())
+            if pid > 0:
+                return pid
+        except ValueError:
+            continue
+    return 0
+
+
 def main():
     global stop
     signal.signal(signal.SIGTERM, _term)
@@ -230,6 +245,7 @@ def main():
     last_mem = 0.0
     last_vmstat = 0.0
     last_rss = 0.0
+    last_ws_tune = 0.0
     low_since = 0.0
     low_logged = 0.0
     while not stop:
@@ -298,6 +314,7 @@ def main():
                   "level=%s" % sysctl("kern.memorystatus_level")])
 
         free = sysctl("vm.page_free_count")
+        pressure = sysctl("kern.memorystatus_vm_pressure_level")
         if free is not None and free < LOWMEM_PAGES:
             if not low_since:
                 low_since = now
@@ -306,6 +323,22 @@ def main():
                 emit(["lowmem", "free_pages=%d" % free, "since=%.0fs" % (now - low_since), "rss=" + top_rss()])
         else:
             low_since = 0.0
+
+        if not os.path.exists(NO_AUTO_TUNE):
+            if pressure is not None and pressure >= 2:
+                if (sysctl("debug.xegfx_nc_reuse") or 0) != 0:
+                    ok = sysctl_set_int("debug.xegfx_nc_reuse", 0)
+                    emit(["nc_reuse", "set=%d" % int(ok), "val=0", "reason=pressure", "pressure=%d" % pressure])
+            elif last_ws_tune == 0.0 or now - last_ws_tune >= WS_TUNE_EVERY:
+                if sysctl("debug.xegfx_nc_reuse") != NC_REUSE_TARGET:
+                    ok = sysctl_set_int("debug.xegfx_nc_reuse", NC_REUSE_TARGET)
+                    emit(["nc_reuse", "set=%d" % int(ok), "val=%d" % NC_REUSE_TARGET])
+            if last_ws_tune == 0.0 or now - last_ws_tune >= WS_TUNE_EVERY:
+                last_ws_tune = now
+                wp = ws_pid()
+                if wp > 0 and sysctl("debug.xegfx_ws_high_pid") != wp:
+                    ok = sysctl_set_int("debug.xegfx_ws_high_pid", wp)
+                    emit(["ws_high", "set=%d" % int(ok), "pid=%d" % wp])
 
         if now - last_vmstat >= VMSTAT_EVERY:
             last_vmstat = now
