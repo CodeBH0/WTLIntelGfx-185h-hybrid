@@ -45,6 +45,10 @@ static inline int xf_pte_real(xf_u64 v) { return (v & 1) && !(v & XF_PTE_MBZ); }
 #define XF_PLANE_SIZE(p)	(0x70190u + (xf_u32)(p) * 0x1000u)
 #define XF_PLANE_SURF(p)	(0x7019cu + (xf_u32)(p) * 0x1000u)
 #define XF_PLANE_SURFLIVE(p)	(0x701acu + (xf_u32)(p) * 0x1000u)
+#define XF_PLANE_FMT_MASK	(0x1fu << 23)		/* ICL+/MTL PLANE_CTL bits 27:23 */
+#define XF_PLANE_FMT_XRGB8888	(4u << 24)		/* 0x04000000: ((ctl >> 23) & 0x1f) == 8 ('BGRA') */
+#define XF_PLANE_FMT_XRGB2101010 (2u << 24)		/* 0x02000000: ((ctl >> 23) & 0x1f) == 4 ('l10r') */
+#define XF_PLANE_ORDER_RGBX	(1u << 20)		/* bit 20: 0 = XRGB LE (native BGRA and l10r) */
 #define XF_GFX_FLSH_CNTL	0x101008u		/* GGTT TLB invalidate */
 #define XF_GUC_TLB_INV		0xcee8u			/* GuC is on: its TLB too, as the accelerator's fb_pat does */
 
@@ -78,6 +82,9 @@ struct xf {
 	xf_u32 front;			/* what PLANE_SURF shows now: boot or a slot */
 	xf_u32 pend;			/* a slot armed in PLANE_SURF whose latch the glue waits for outside the lock; 0 = none */
 	xf_u32 pendF0;			/* FRMCOUNT when that arm was written */
+	xf_u8 boot_fmt30;		/* 1 = boot framebuffer scans XRGB2101010, 0 = XRGB8888 */
+	xf_u8 front_fmt30;		/* format currently latched on PLANE_CTL */
+	xf_u8 pend_fmt30;		/* format armed for pend */
 	xf_u64 tick;
 	struct xf_slot s[XF_SLOTS];
 	xf_u32 base[XF_SLOTS];		/* GGTT address of each slot once xf_place() ran; 0 = no usable range */
@@ -108,18 +115,19 @@ static inline int xf_slot_of(const struct xf *x, xf_u32 addr)
 	return -1;
 }
 
-/* the pipe that shows a w x h linear XRGB8888 plane with this pitch; XF_* < 0 when none does */
+/* the pipe that shows a w x h linear XRGB8888 or XRGB2101010 plane with this pitch; XF_* < 0 when none does */
 static int xf_pipe_find(volatile xf_u8 *bar, xf_u32 w, xf_u32 h, xf_u32 pitch)
 {
 	int p, why = XF_NO_PIPE;
 
 	for (p = 0; p < 4; p++) {
 		xf_u32 ctl = xf_rd(bar, XF_PLANE_CTL(p)), size = xf_rd(bar, XF_PLANE_SIZE(p));
+		xf_u32 fmt = (ctl >> 23) & 0x1fu;
 		if (!(xf_rd(bar, XF_TRANSCONF(p)) & 0x80000000u) || !(ctl & 0x80000000u))
 			continue;
 		if ((size & 0xffffu) + 1 != w || ((size >> 16) & 0xffffu) + 1 != h)
 			continue;
-		if (((ctl >> 23) & 0x1fu) != 8 || ((ctl >> 10) & 0x7u) != 0) {
+		if ((fmt != 8u && fmt != 4u) || (ctl & XF_PLANE_ORDER_RGBX) || ((ctl >> 10) & 0x7u) != 0) {
 			why = XF_PLANE_FMT;
 			continue;
 		}
@@ -266,6 +274,19 @@ static int xf_map(struct xf *x, int i, xf_u64 key, const xf_u64 *phys, xf_u32 n)
 	return XF_OK;
 }
 
+/* Update PLANE_CTL pixel format (double-buffered, armed by PLANE_SURF) when needed, then write PLANE_SURF. */
+static xf_u32 xf_write_fmt(struct xf *x, xf_u32 surf, int fmt30)
+{
+	xf_u32 ctl = xf_rd(x->bar, XF_PLANE_CTL(x->pipe));
+	xf_u32 want_ctl = (ctl & ~(XF_PLANE_FMT_MASK | XF_PLANE_ORDER_RGBX)) |
+			  (fmt30 ? XF_PLANE_FMT_XRGB2101010 : XF_PLANE_FMT_XRGB8888);
+	if (want_ctl != ctl)
+		xf_wr(x->bar, XF_PLANE_CTL(x->pipe), want_ctl);
+	xf_u32 reg = xf_rd(x->bar, XF_PLANE_SURF(x->pipe));
+	xf_wr(x->bar, XF_PLANE_SURF(x->pipe), surf | (reg & 0xfffu));
+	return xf_rd(x->bar, XF_FRMCOUNT(x->pipe));
+}
+
 /* PLANE_SURF := surf (its low flag bits kept); returns the FRMCOUNT at the write */
 static xf_u32 xf_write(struct xf *x, xf_u32 surf)
 {
@@ -311,7 +332,12 @@ static int xf_wait(struct xf *x, xf_u32 surf, xf_u32 f0)
 	return (xf_rd(bar, XF_PLANE_SURFLIVE(x->pipe)) & ~0xfffu) == surf;
 }
 
-/* PLANE_SURF := surf; 1 when SURFLIVE shows it within a few frames */
+/* PLANE_SURF := surf (with optional PLANE_CTL format update); 1 when SURFLIVE shows it within a few frames */
+static int xf_show_fmt(struct xf *x, xf_u32 surf, int fmt30)
+{
+	return xf_wait(x, surf, xf_write_fmt(x, surf, fmt30));
+}
+
 static int xf_show(struct xf *x, xf_u32 surf)
 {
 	return xf_wait(x, surf, xf_write(x, surf));
@@ -322,8 +348,10 @@ static int xf_flip(struct xf *x, int i)
 {
 	xf_u32 want = xf_slot_addr(x, i);
 
-	if (!x->boot)
+	if (!x->boot) {
 		x->boot = xf_rd(x->bar, XF_PLANE_SURF(x->pipe)) & ~0xfffu;
+		x->boot_fmt30 = ((xf_rd(x->bar, XF_PLANE_CTL(x->pipe)) & XF_PLANE_FMT_MASK) == XF_PLANE_FMT_XRGB2101010) ? 1 : 0;
+	}
 	if (x->front == want)
 		return XF_OK;
 	if (xf_show(x, want)) {
@@ -336,23 +364,33 @@ static int xf_flip(struct xf *x, int i)
 	return XF_NO_LATCH;
 }
 
-/* arm slot i in PLANE_SURF while the caller holds the lock: 1 when the panel already shows it (nothing to wait for),
- * 0 when it was written and the caller confirms with xf_confirm() outside the lock, <0 on no pipe */
-static int xf_arm(struct xf *x, int i)
+/* arm slot i in PLANE_CTL + PLANE_SURF while the caller holds the lock:
+ * 1 when the panel already shows this slot with the same format, 0 when armed, <0 on no pipe. */
+static int xf_arm_fmt(struct xf *x, int i, int fmt30)
 {
 	xf_u32 want = xf_slot_addr(x, i);
+	xf_u32 want_fmt = fmt30 ? XF_PLANE_FMT_XRGB2101010 : XF_PLANE_FMT_XRGB8888;
 
 	if (!x->bar)
 		return XF_NO_PIPE;
-	if (!x->boot)
+	if (!x->boot) {
 		x->boot = xf_rd(x->bar, XF_PLANE_SURF(x->pipe)) & ~0xfffu;
+		x->boot_fmt30 = ((xf_rd(x->bar, XF_PLANE_CTL(x->pipe)) & XF_PLANE_FMT_MASK) == XF_PLANE_FMT_XRGB2101010) ? 1 : 0;
+	}
 	if (x->front == want &&
+	    (xf_rd(x->bar, XF_PLANE_CTL(x->pipe)) & (XF_PLANE_FMT_MASK | XF_PLANE_ORDER_RGBX)) == want_fmt &&
 	    (xf_rd(x->bar, XF_PLANE_SURF(x->pipe)) & ~0xfffu) == want &&
 	    (xf_rd(x->bar, XF_PLANE_SURFLIVE(x->pipe)) & ~0xfffu) == want)
 		return 1;
-	x->pendF0 = xf_write(x, want);
+	x->pendF0 = xf_write_fmt(x, want, fmt30);
 	x->pend = want;
+	x->pend_fmt30 = fmt30 ? 1 : 0;
 	return 0;
+}
+
+static int xf_arm(struct xf *x, int i)
+{
+	return xf_arm_fmt(x, i, 0);
 }
 
 /* the latch of the arm xf_arm wrote: 1 = the panel took it */
@@ -361,17 +399,28 @@ static int xf_confirm(struct xf *x, xf_u32 surf, xf_u32 f0)
 	return xf_wait(x, surf, f0);
 }
 
-/* back to the boot framebuffer; 1 when the panel took it (or was there) */
-static int xf_home(struct xf *x)
+/* back to the boot framebuffer (restoring PLANE_CTL to boot_fmt30); 1 when the panel took it (or was there) */
+static int xf_home_fmt(struct xf *x, int boot_fmt30)
 {
 	if (x->pend)
 		return 0;
-	if (!x->boot || !x->bar || x->front == x->boot)
+	if (!x->boot || !x->bar)
 		return 1;
-	if (!xf_show(x, x->boot))
+	x->boot_fmt30 = boot_fmt30 ? 1 : 0;
+	xf_u32 want_fmt = boot_fmt30 ? XF_PLANE_FMT_XRGB2101010 : XF_PLANE_FMT_XRGB8888;
+	if (x->front == x->boot &&
+	    (xf_rd(x->bar, XF_PLANE_CTL(x->pipe)) & (XF_PLANE_FMT_MASK | XF_PLANE_ORDER_RGBX)) == want_fmt)
+		return 1;
+	if (!xf_show_fmt(x, x->boot, boot_fmt30))
 		return 0;
 	x->front = x->boot;
+	x->front_fmt30 = x->boot_fmt30;
 	return 1;
+}
+
+static int xf_home(struct xf *x)
+{
+	return xf_home_fmt(x, x->boot_fmt30);
 }
 
 /*

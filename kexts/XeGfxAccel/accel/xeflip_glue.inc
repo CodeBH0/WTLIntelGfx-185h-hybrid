@@ -93,11 +93,12 @@ static xf_u64 gXfPte[XF_SLOTS][XF_SLOT_PAGES];
 static IOMemoryDescriptor *gXfMd[XF_SLOTS];         // retained and prepared while its slot maps it
 static IOMemoryMap *gXfMap[XF_SLOTS];               // persistent kernel mapping for CLWB write-back before scanout
 static unsigned long long gXfGeo[XF_SLOTS][3];      // width, height, row pitch of the surface in each slot
+static unsigned gXfFmt[XF_SLOTS];                   // pixel format ('BGRA' or 'l10r') of the surface in each slot
 static IOLock *gXfLock;
 static struct thread_call *gXfIdleCall;
 static IOService *gXfFb;                            // framebuffer of the last flip (held by the accelerator)
 static uint64_t gXfLastFlip;
-static SInt64 gCntXfFlips, gCntXfMaps, gCntXfHomes, gCntXfIdleHomes, gCntXfKept, gCntXfCopied;
+static SInt64 gCntXfFlips, gCntXfL10rFlips, gCntXfMaps, gCntXfHomes, gCntXfIdleHomes, gCntXfKept, gCntXfCopied;
 static char gXfGgtt[192] = "not placed yet (written when debug.xegfxaccel_xeflip goes to 1)";
 static bool xfHomeWithCopy(NVAccel *a, bool requireCopy = true);
 static bool xfRelease(int i);
@@ -155,6 +156,7 @@ ACCEL_SYSCTL(INT, ACCEL_OID(xeflip_last_why), CTLFLAG_RD | CTLFLAG_LOCKED | CTLF
 ACCEL_SYSCTL(INT, ACCEL_OID(xeflip_map_us), CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXfMapUs, 0, "last surface mapped into a slot, us");
 ACCEL_SYSCTL(INT, ACCEL_OID(xeflip_flip_us), CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXfFlipUs, 0, "last flip until the panel took it, us");
 ACCEL_SYSCTL(QUAD, ACCEL_OID(xeflip_flips), CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfFlips, "frames shown straight from the surface (zero copy)");
+ACCEL_SYSCTL(QUAD, ACCEL_OID(xeflip_l10r_flips), CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfL10rFlips, "10-bit l10r frames shown straight from the surface (zero copy)");
 ACCEL_SYSCTL(QUAD, ACCEL_OID(xeflip_maps), CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfMaps, "surfaces mapped into a GGTT slot");
 ACCEL_SYSCTL(QUAD, ACCEL_OID(xeflip_homes), CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfHomes, "boot framebuffer shown again after a copied frame");
 ACCEL_SYSCTL(QUAD, ACCEL_OID(xeflip_idle_homes), CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfIdleHomes, "boot framebuffer shown again after an idle panel (frame copied first)");
@@ -190,6 +192,7 @@ static void nvXeFlipSysctls(void)
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(xeflip)));          sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(xeflip_idle_ms)));
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(xeflip_last_why))); sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(xeflip_map_us)));
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(xeflip_flip_us)));  sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(xeflip_flips)));
+    sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(xeflip_l10r_flips)));
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(xeflip_maps)));     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(xeflip_homes)));
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(xeflip_idle_homes))); sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(xeflip_kept)));
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(xeflip_copied)));   sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(xeflip_ggtt)));
@@ -226,6 +229,7 @@ static bool xfRelease(int i)
     if (gXfMap[i]) { gXfMap[i]->release(); gXfMap[i] = nullptr; }
     if (gXfMd[i]) { gXfMd[i]->complete(); gXfMd[i]->release(); gXfMd[i] = nullptr; }
     if (gXfSurface[i]) { ((OSObject *)gXfSurface[i])->release(); gXfSurface[i] = nullptr; }
+    gXfFmt[i] = 0;
     gXf.s[i].key = 0;
     return true;
 }
@@ -330,7 +334,7 @@ static void xfFlushSlot(int i, unsigned long long bytes)
     gXfFlushUs = (int)nvXeUs(t0);
 }
 // Lock held. Use the existing mapping, and publish the boot surface only after the copy is visible.
-static bool xfCopyFrontToBoot(NVAccel *a)
+static bool xfCopyFrontToBoot(NVAccel *a, bool *boot30Out = nullptr)
 {
     const int i = xf_slot_of(&gXf, gXf.front);
     if (!a || !gXfFb || i < 0 || !gXfMap[i] || !gXfSurface[i]) return false;
@@ -341,15 +345,25 @@ static bool xfCopyFrontToBoot(NVAccel *a)
         (xf_rd(gXf.bar, XF_PLANE_SURFLIVE(gXf.pipe)) & ~0xfffu) != gXf.front) return false;
     const auto *src = (const unsigned char *)gXfMap[i]->getVirtualAddress();
     const unsigned long long w = gXfGeo[i][0], h = gXfGeo[i][1], p = gXfGeo[i][2];
+    const unsigned fmt = gXfFmt[i] ? gXfFmt[i] : XE_IOP_FMT_BGRA;
     struct NVRMVramRequest q = {};
     q.version = NVRM_VRAM_ABI_VERSION;
     if (!src || gXfMap[i]->getLength() < h * p ||
         a->askFramebufferForScanout(&q, gXfFb) != kIOReturnSuccess ||
         !q.kva || q.width != w || q.height != h || q.pitch < 4 * w)
         return false;
+    const bool dst30 = (q.flags & NVRM_VRAM_SCANOUT_30BIT) != 0;
+    if (boot30Out) *boot30Out = dst30;
     auto *dst = (unsigned char *)q.kva;
-    for (unsigned long long y = 0; y < h; y++)
-        memcpy(dst + y * q.pitch, src + y * p, (size_t)(4 * w));
+    if (XE_IOP_IS_DIRECT_MATCH(fmt, dst30)) {
+        for (unsigned long long y = 0; y < h; y++)
+            memcpy(dst + y * q.pitch, src + y * p, (size_t)(4 * w));
+    } else {
+        for (unsigned long long y = 0; y < h; y++)
+            xe_iop_convert_row((volatile unsigned *)(dst + y * q.pitch),
+                               (const volatile unsigned *)(src + y * p),
+                               (unsigned)w, fmt, dst30 ? 1 : 0);
+    }
     __asm__ __volatile__("sfence" ::: "memory");
     return nvSurfSnapshot(id, &after) && before == after &&
         (xf_rd(gXf.bar, XF_PLANE_SURF(gXf.pipe)) & ~0xfffu) == gXf.front &&
@@ -360,8 +374,15 @@ static bool xfHomeWithCopy(NVAccel *a, bool requireCopy)
 {
     if (gXf.pend) return false;
     if (!gXf.bar || !gXf.boot || gXf.front == gXf.boot) return true;
-    if (!xfCopyFrontToBoot(a) && requireCopy) return false;
-    return xf_home(&gXf) != 0;
+    bool boot30 = gXf.boot_fmt30 != 0;
+    if (!xfCopyFrontToBoot(a, &boot30) && requireCopy) return false;
+    if (!requireCopy && a && gXfFb) {
+        struct NVRMVramRequest q = {};
+        q.version = NVRM_VRAM_ABI_VERSION;
+        if (a->askFramebufferForScanout(&q, gXfFb) == kIOReturnSuccess)
+            boot30 = (q.flags & NVRM_VRAM_SCANOUT_30BIT) != 0;
+    }
+    return xf_home_fmt(&gXf, boot30 ? 1 : 0) != 0;
 }
 
 static void xfScheduleIdle(unsigned ms)
@@ -420,6 +441,9 @@ static int xf_vblank_left_us(struct xf *x)
 
 static bool nvXeFlipDo(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, volatile xf_u8 *bar, int p, void *pipe)
 {
+    const unsigned fmt = s->getPixelFormat();
+    const bool raw10 = (fmt == XE_IOP_FMT_L10R);
+    if (!raw10 && fmt != XE_IOP_FMT_BGRA) return xfNo(-9);
     const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
     IOMemoryDescriptor *md = s->getMemoryDescriptor();
     if (!H || !P || P > XF_SLOT_STRIDE / H) return xfNo(XF_TOO_BIG);
@@ -497,6 +521,7 @@ static bool nvXeFlipDo(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, v
                 ((OSObject *)s)->retain(); gXfSurface[i] = s;
                 md->retain(); gXfMd[i] = md; gXfMap[i] = m;
                 gXfGeo[i][0] = W; gXfGeo[i][1] = H; gXfGeo[i][2] = P;
+                gXfFmt[i] = fmt;
                 gXfMapUs = (int)nvXeUs(t0);
             } else {
                 IOLockUnlock(l);
@@ -504,14 +529,15 @@ static bool nvXeFlipDo(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, v
                 return xfNo(XF_NO_SLOT);
             }
             const SInt64 nm = OSAddAtomic64(1, &gCntXfMaps);
-            if (nm < 8) ALOG("xeflip: surface 0x%x %llux%llu pitch %llu -> slot %d at GGTT 0x%08x (%u pages, %d us)",
-                             s->getSurfaceID(), W, H, P, i, xf_slot_addr(&gXf, i), pages, gXfMapUs);
+            if (nm < 8) ALOG("xeflip: surface 0x%x %llux%llu pitch %llu%s -> slot %d at GGTT 0x%08x (%u pages, %d us)",
+                             s->getSurfaceID(), W, H, P, raw10 ? " l10r" : "", i, xf_slot_addr(&gXf, i), pages, gXfMapUs);
         } else {
             IOFree(phys, physSize);
             m->release(); md->complete();
         }
     }
-    if (!gXfSurface[i] || gXfSurface[i]->getSurfaceID() != s->getSurfaceID() || gXfGeo[i][0] != W || gXfGeo[i][1] != H || gXfGeo[i][2] != P) {
+    if (!gXfSurface[i] || gXfSurface[i]->getSurfaceID() != s->getSurfaceID() || gXfFmt[i] != fmt ||
+        gXfGeo[i][0] != W || gXfGeo[i][1] != H || gXfGeo[i][2] != P) {
         IOLockUnlock(l);
         return xfNo(-11);
     }
@@ -532,7 +558,7 @@ static bool nvXeFlipDo(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, v
         OSAddAtomic64(1, &gCntXfKept);
         return true;
     }
-    const int armed = xf_arm(&gXf, i);
+    const int armed = xf_arm_fmt(&gXf, i, raw10 ? 1 : 0);
     if (flushAfter) xfFlushSlot(i, bytes);
     if (armed < 0) {
         IOLockUnlock(l);
@@ -546,19 +572,22 @@ static bool nvXeFlipDo(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, v
         gXf.pend = 0;
         if (!latched) {
             const xf_u32 previous = gXf.front ? gXf.front : gXf.boot;
-            (void)xf_show(&gXf, previous);
+            const int prevFmt30 = gXf.front ? (int)gXf.front_fmt30 : (int)gXf.boot_fmt30;
+            (void)xf_show_fmt(&gXf, previous, prevFmt30);
             gXf.front = xf_rd(gXf.bar, XF_PLANE_SURFLIVE(gXf.pipe)) & ~0xfffu;
             IOLockUnlock(l);
             return xfNo(XF_NO_LATCH);
         }
         gXf.front = want;
+        gXf.front_fmt30 = raw10 ? 1 : 0;
         gXf.s[i].lru = ++gXf.tick;
     }
     gXfFlipUs = (int)nvXeUs(t1);
     gXfFb = fb; gXfLastFlip = mach_absolute_time();
     const SInt64 n = OSAddAtomic64(1, &gCntXfFlips);
-    if (n < 3 || n == 600) ALOG("xeflip: frame #%lld on the panel straight from surface 0x%x (slot %d, %d us to latch, boot 0x%08x)",
-                                (long long)n + 1, s->getSurfaceID(), i, gXfFlipUs, gXf.boot);
+    if (raw10) OSAddAtomic64(1, &gCntXfL10rFlips);
+    if (n < 3 || n == 600) ALOG("xeflip: frame #%lld on the panel straight from surface 0x%x%s (slot %d, %d us to latch, boot 0x%08x)",
+                                (long long)n + 1, s->getSurfaceID(), raw10 ? " l10r" : "", i, gXfFlipUs, gXf.boot);
     xfArmIdle();
     IOLockUnlock(l);
     return true;
@@ -688,7 +717,8 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, voi
     if (!gXeFlip || head != 4 || !s || !a) return false;
     if (!gXeMmio && a->fPCI) gXeMmio = a->fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
     if (!gXeMmio || gXeMmio->getLength() < 0x1000000) return xfNo(-8);
-    if (s->getPixelFormat() != 0x42475241u) return xfNo(-9);   // 'BGRA': the plane's XRGB8888
+    const unsigned fmt = s->getPixelFormat();
+    if (fmt != XE_IOP_FMT_BGRA && fmt != XE_IOP_FMT_L10R) return xfNo(-9);   // native Display 14 XRGB8888 or XRGB2101010 ('l10r')
     const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
     if (!W || !H || W > 16384 || H > 16384 || P < 4 * W || (P & 63)) return xfNo(-10);
     IOMemoryDescriptor *md = s->getMemoryDescriptor();
@@ -770,12 +800,14 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, voi
     return nvXeFlipDo(a, fb, head, s, bar, p, pipe);
 }
 // after a copied frame (it went into the boot framebuffer): show the boot framebuffer again
-static void nvXeFlipHome(void)
+static void nvXeFlipHome(bool boot30 = false)
 {
     IOLock *l = gXfLock;
     if (!l) return;
     IOLockLock(l);
-    if (gXf.bar && gXf.boot && gXf.front != gXf.boot && xf_home(&gXf)) OSAddAtomic64(1, &gCntXfHomes);
+    if (gXf.bar && gXf.boot && (gXf.front != gXf.boot || gXf.front_fmt30 != (boot30 ? 1u : 0u)) &&
+        xf_home_fmt(&gXf, boot30 ? 1 : 0))
+        OSAddAtomic64(1, &gCntXfHomes);
     IOLockUnlock(l);
 }
 // the accelerator stops: last frame into the boot framebuffer, boot framebuffer on the panel, surfaces let go

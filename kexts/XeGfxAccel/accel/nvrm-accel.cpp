@@ -35,6 +35,7 @@
 #include "IOAccelTask.h"
 #include "IOAccelMemoryMap.h"
 #include "../nvrm_gpuva_abi.h"
+#include "xe_iop_pixel.h"
 class NVMemoryMap;
 static unsigned long long nvAccelGpuVaAlloc(IOAccelMemoryMap *map,
                                            unsigned long long len, unsigned long long align);
@@ -948,10 +949,21 @@ public:
     // right after such a call (N-258, panic 00:17). The boot mode never changes under us.
     struct NVRMVramRequest fBootDesc = {};
     bool fBootDescOK = false;
+    const OSSymbol *fSymXeScanoutFlags = nullptr;
+    unsigned int queryXeScanoutFlags(IOFramebuffer *ifb) {
+        if (!ifb) return 0;
+        if (!fSymXeScanoutFlags) fSymXeScanoutFlags = OSSymbol::withCStringNoCopy(XEGFX_SCANOUT_FLAGS_FN);
+        uint32_t sflags = 0;
+        if (fSymXeScanoutFlags &&
+            ifb->callPlatformFunction(fSymXeScanoutFlags, false, &sflags, nullptr, nullptr, nullptr) == kIOReturnSuccess)
+            return sflags;
+        return 0;
+    }
     IOReturn describeBootFramebuffer(IOFramebuffer *ifb, struct NVRMVramRequest *r) {
         if (fBootDescOK) {
             r->kva = fBootDesc.kva; r->phys = fBootDesc.phys; r->width = fBootDesc.width; r->height = fBootDesc.height;
             r->pitch = fBootDesc.pitch; r->actualSize = fBootDesc.actualSize; r->size = fBootDesc.size;
+            r->flags = queryXeScanoutFlags(ifb);
             return kIOReturnSuccess;
         }
         IODisplayModeID mode = 0; IOIndex depth = 0; IOPixelInformation pi = {};
@@ -974,6 +986,7 @@ public:
         r->phys = fBootFBPhys;
         r->width = pi.activeWidth; r->height = pi.activeHeight; r->pitch = pi.bytesPerRow;
         r->actualSize = fBootFBMap->getLength(); r->size = r->actualSize;
+        r->flags = queryXeScanoutFlags(ifb);
         ALOG("boot framebuffer %s: %u x %u pitch %u, %llu bytes at %p (CPU copy target)", ifb->getName(), r->width,
              r->height, r->pitch, (unsigned long long)r->actualSize, r->kva);
         fBootDesc.kva = r->kva; fBootDesc.phys = r->phys; fBootDesc.width = r->width; fBootDesc.height = r->height;
@@ -1559,7 +1572,7 @@ public:
 };
 
 static int    gNvIop = 0;
-static SInt64 gCntIopOk, gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSurf, gCntIopBlank;
+static SInt64 gCntIopOk, gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSurf, gCntIopBlank, gCntIopL10r, gCntIop30Bit, gCntIopHalf;
 static SInt64 gCntIopOkHead[kNvMaxFB];
 #define NVIOP_LOG_MAX 40
 static unsigned gIopLogs = 0;
@@ -1876,7 +1889,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     OSObject  *ro = txn->getPlaneResource(0, 0);
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
 
-    const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false;
+    const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; unsigned srcFmt = XE_IOP_FMT_BGRA; bool fromRes = false;
     NVResource *res = OSDynamicCast(NVResource, ro);
     NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
     static SInt32 gIopK6Logs;
@@ -1910,15 +1923,17 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         if (!nvSurfWaitReady(s->getSurfaceID())) return kIOReturnSuccess;
         if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
         const unsigned fmt = s->getPixelFormat();
-        if (fmt != 0x42475241u) NVIOP_FAIL(kIOReturnUnsupported, "surface 0x%x format 0x%08x is not BGRA", s->getSurfaceID(), fmt);
+        if (fmt != XE_IOP_FMT_BGRA && fmt != XE_IOP_FMT_L10R && fmt != XE_IOP_FMT_RGHA)
+            NVIOP_FAIL(kIOReturnUnsupported, "surface 0x%x format 0x%08x is not BGRA/l10r/RGhA", s->getSurfaceID(), fmt);
+        const unsigned bpp = XE_IOP_BYTES_PER_PIXEL(fmt);
         const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
-        if (!W || !H || P < 4 || W > 16384 || H > 16384 || P > 16384ull * 8) NVIOP_FAIL(kIOReturnBadArgument, "surface geometry %llux%llu pitch %llu", W, H, P);
-        if (P < 4 * W || (P & 3)) NVIOP_FAIL(kIOReturnBadArgument, "surface %llux%llu: row pitch %llu is under 4*W or not word-aligned", W, H, P);
+        if (!W || !H || P < bpp || W > 16384 || H > 16384 || P > 16384ull * 8) NVIOP_FAIL(kIOReturnBadArgument, "surface geometry %llux%llu pitch %llu", W, H, P);
+        if (P < (unsigned long long)bpp * W || (P & 3)) NVIOP_FAIL(kIOReturnBadArgument, "surface %llux%llu: row pitch %llu is under %u*W or not word-aligned", W, H, P, bpp);
         IOMemoryDescriptor *md = s->getMemoryDescriptor();
         if (!md) NVIOP_FAIL(kIOReturnNoMemory, "surface 0x%x has no memory descriptor", s->getSurfaceID());
         src = (const volatile unsigned int *)iopMapSurface(s->getSurfaceID(), md, H * P);
         if (!src) NVIOP_FAIL(kIOReturnVMError, "surface 0x%x would not prepare/map %llu bytes", s->getSurfaceID(), H * P);
-        w = (unsigned)W; h = (unsigned)H; pitch = (unsigned)P;
+        w = (unsigned)W; h = (unsigned)H; pitch = (unsigned)P; srcFmt = fmt;
     } else {
         NVIOP_FAIL(kIOReturnUnsupported, "plane resource %p is not an NVResource with a CPU mapping, and there is no IOSurface", ro);
     }
@@ -1931,6 +1946,12 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
     if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
 
+    const bool dst30 = (q.flags & NVRM_VRAM_SCANOUT_30BIT) != 0;
+    const bool directCopy = XE_IOP_IS_DIRECT_MATCH(srcFmt, dst30);
+    if (srcFmt == XE_IOP_FMT_L10R) OSAddAtomic64(1, &gCntIopL10r);
+    if (srcFmt == XE_IOP_FMT_RGHA) OSAddAtomic64(1, &gCntIopHalf);
+    if (dst30) OSAddAtomic64(1, &gCntIop30Bit);
+
     nvAccelIopHome(fb, head);
     const unsigned words = (((pitch < q.pitch) ? pitch : q.pitch) & ~3u) / 4;
     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
@@ -1942,9 +1963,14 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         nvXeIopCapture(d, dpr, w, h, 3);   // anything written into the panel during the vblank (a kernel cursor) shows here
         const uint64_t t0 = mach_absolute_time();
         if (gIopClflush) nvXeIopClflush(src, (size_t)h * pitch);
-        if (pitch == q.pitch) memcpy((void *)d, (const void *)src, (size_t)h * pitch);
-        else for (unsigned y = 0; y < h; y++)
-            memcpy((void *)(d + (unsigned long)y * dpr), (const void *)(src + (unsigned long)y * spr), (size_t)words * 4);
+        if (directCopy) {
+            if (pitch == q.pitch) memcpy((void *)d, (const void *)src, (size_t)h * pitch);
+            else for (unsigned y = 0; y < h; y++)
+                memcpy((void *)(d + (unsigned long)y * dpr), (const void *)(src + (unsigned long)y * spr), (size_t)words * 4);
+        } else {
+            for (unsigned y = 0; y < h; y++)
+                xe_iop_convert_row(d + (unsigned long)y * dpr, src + (unsigned long)y * spr, w, srcFmt, dst30 ? 1 : 0);
+        }
         gIopCopyUs = (int)nvXeUs(t0);
         nvXeIopCapture(d, dpr, w, h, 1);
         nvXeIopCapLater(d, dpr, src, spr, w, h);
@@ -1954,10 +1980,14 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     for (unsigned y = 0; y < h; y++) {
         const volatile unsigned int *sp = src + (unsigned long)y * spr;
         volatile unsigned int *dp = d + (unsigned long)y * dpr;
-        for (unsigned x = 0; x < words; x++) dp[x] = sp[x];
+        if (directCopy) {
+            for (unsigned x = 0; x < words; x++) dp[x] = sp[x];
+        } else {
+            xe_iop_convert_row(dp, sp, w, srcFmt, dst30 ? 1 : 0);
+        }
     }
 #ifdef NMX_XEGFX
-    if (head == 4) nvXeFlipHome();   // <xeflip> the frame just copied is in the boot framebuffer: show that again
+    if (head == 4) nvXeFlipHome(dst30);   // <xeflip> the frame just copied is in the boot framebuffer: show that again
 #endif
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
@@ -2071,6 +2101,9 @@ NVACCEL_CNT(iop_empty,        gCntIopEmpty,       "K3: transactions with no plan
 NVACCEL_CNT(iop_src_res,      gCntIopSrcRes,      "K3: frames sourced from our VRAM resource");
 NVACCEL_CNT(iop_src_surf,     gCntIopSrcSurf,     "K3: frames sourced from the IOSurface memory");
 NVACCEL_CNT(iop_blank,        gCntIopBlank,       "K6: frames copied whose 64 samples were all ONE colour (a blank frame)");
+NVACCEL_CNT(iop_l10r,         gCntIopL10r,        "frames copied from 10-bit l10r IOSurfaces");
+NVACCEL_CNT(iop_30bit,        gCntIop30Bit,       "frames copied into a 30-bit (X2R10G10B10) scanout");
+NVACCEL_CNT(iop_half,         gCntIopHalf,        "frames copied from half-float RGhA IOSurfaces");
 static SInt64 gCntIopCopySkip;
 NVACCEL_CNT(iop_copy_skip,    gCntIopCopySkip,    "frames kept on the panel because the surface's newest pixels were not yet in system memory");
 static int    gIopFlip = 0;
@@ -2303,6 +2336,8 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(iop_ok)));         sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(iop_fail)));
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(iop_empty)));
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(iop_src_res)));    sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(iop_src_surf)));
+    sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(iop_l10r)));       sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(iop_30bit)));
+    sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(iop_half)));
     sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(iop_blank)));      sysctl_register_oid(&ACCEL_SYSCTL_SYMBOL(ACCEL_OID(iop_copy_skip)));
 #ifdef NMX_XEGFX
     nvXeVblSysctls();

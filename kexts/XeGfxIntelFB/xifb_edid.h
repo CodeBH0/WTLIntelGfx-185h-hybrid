@@ -77,6 +77,44 @@ static inline bool xifbEdidVerticalRange(const uint8_t *e, int len, uint32_t *mi
     return false;
 }
 
+// EDID 1.4 byte 20 digital color bit depth (0 = undefined/analog, else 6/8/10/12/14/16 bpc).
+static inline unsigned xifbEdidDigitalBpc(const uint8_t *e, int len)
+{
+    if (!e || len < 128 || !(e[20] & 0x80u)) return 0;
+    static constexpr unsigned table[8] = { 0, 6, 8, 10, 12, 14, 16, 0 };
+    return table[(e[20] >> 4) & 7u];
+}
+
+// CTA-861 HDR Static Metadata Data Block (extension block 0x02, tag 7, extended tag 6):
+// bit 2 of EOTF mask is SMPTE ST 2084 (PQ / HDR10).
+static inline bool xifbEdidHdrPq(const uint8_t *e, int len, unsigned *maxLumCode)
+{
+    if (!e || len < 256) return false;
+    for (int blk = 128; blk + 128 <= len; blk += 128) {
+        const uint8_t *x = e + blk;
+        if (x[0] != 0x02) continue;
+        const unsigned end = x[2] < 4 ? 4u : (x[2] > 127 ? 127u : (unsigned)x[2]);
+        for (unsigned i = 4; i < end;) {
+            const unsigned tag = x[i] >> 5, dlen = x[i] & 31u;
+            if (i + 1u + dlen > end) break;
+            if (tag == 7u && dlen >= 3u && x[i + 1] == 6u && (x[i + 2] & 4u)) {
+                if (maxLumCode) *maxLumCode = dlen >= 5u ? x[i + 4] : 0u;
+                return true;
+            }
+            i += 1u + dlen;
+        }
+    }
+    return false;
+}
+
+// True when the eDP sink's DSC decoder and EDID both allow 10 bpc RGB input.
+static inline bool xifbSinkSupports10Bpc(const uint8_t (&caps)[16], const uint8_t *e, int len)
+{
+    if (!(caps[0] & 1u) || !(caps[9] & 1u) || !(caps[10] & 4u)) return false;
+    const unsigned ebpc = xifbEdidDigitalBpc(e, len);
+    return ebpc == 0 || ebpc >= 10u;
+}
+
 static inline void xifbFinalizeTiming(XifbTiming *t)
 {
     const uint64_t tot = (uint64_t)(t->hActive + t->hBlanking) * (uint64_t)(t->vActive + t->vBlanking);

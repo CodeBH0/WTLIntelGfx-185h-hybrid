@@ -38,7 +38,7 @@ static inline void xifbMtlReuseGopDscHeight(XifbTiming &timing, const uint32_t (
 
 // The firmware uses 64-symbol TUs, fixed N values and the legacy 8b/10b symbol clock.
 static inline bool xifbBuildMtlMode(const XifbTiming &t, const uint8_t (&caps)[16], uint32_t symbolClockKHz,
-                                    uint8_t lanes, XifbMtlMode &out)
+                                    uint8_t lanes, XifbMtlMode &out, uint8_t bpc = 8)
 {
     if (!symbolClockKHz || (lanes != 1 && lanes != 2 && lanes != 4) ||
         !t.pixelClock || t.pixelClock > 2700000000ull || t.dscBppX16 != 128 ||
@@ -58,7 +58,7 @@ static inline bool xifbBuildMtlMode(const XifbTiming &t, const uint8_t (&caps)[1
     const uint64_t dataM = (stream * dataN + payload * 8u) / (payload * 16u);
     const uint64_t linkM = (t.pixelClock * linkN + linkClock / 2u) / linkClock;
     if (!dataM || dataM >= dataN || !linkM || linkM > 0xffffffu ||
-        !xifbBuildDscProgram(t, caps, out.dsc))
+        !xifbBuildDscProgram(t, caps, out.dsc, bpc))
         return false;
 
     const uint32_t hSyncStart = t.hActive + t.hSyncOffset;

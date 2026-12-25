@@ -85,7 +85,7 @@ static void xifbGuardClear()
 // kmutil places a kext in a kernel collection only with a _kmod_info symbol (Xcode generates it; this build does not)
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.24", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.25", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
 
@@ -514,6 +514,8 @@ static bool xifbBlSet(uint32_t v)
 }
 // </backlight>
 
+static const char kXifbPixelFormats10[] = IO32BitDirectPixels "\0" kIO30BitDirectPixels "\0";
+
 class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     OSDeclareDefaultStructors(XeGfxIntelFramebuffer)
     uint8_t fRawEdid[XIFB_EDID_MAX] = {}; int fRawEdidLen = 0;
@@ -523,10 +525,14 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     uint8_t fDscCaps[16] = {};
     uint8_t fSinkLinkCode = 0;
     uint8_t fSinkLanes = 0;
+    bool fSinkVscSdp = false;
     XifbC10Pll fBootC10Pll {};
     XifbC10Pll fActiveC10Pll {};
     XifbMtlScanout fBootScanout {};
     uint32_t fBootDsc[12] = {};
+    XifbDscProgram fBootDsc8 {};
+    XifbDscProgram fBootDsc10 {};
+    bool fHaveBootDsc8 = false, fHaveBootDsc10 = false;
     uint32_t fVrrMinHz = 0, fVrrMaxHz = 0;
     uint32_t fBootW = 0, fBootH = 0;
     IODisplayModeID fBootMode = 100, fCurMode = 100;
@@ -534,6 +540,13 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     IODetailedTimingInformationV2 fDT[64] = {}; unsigned fNDT = 0;
     bool fModesRequested = false, fModesActive = false, fNoOverride = false;
     bool fRequireHighArm = false, fHighModesetArmed = false;
+    bool fTenBitReq = false, fHdrReq = false, fExp30Req = false;
+    bool fSupports10Bpc = false, fHdrCapable = false;
+    unsigned fHdrMaxLumCode = 0;
+    bool fScan30 = false, fHdrActive = false, fHdrMetaSet = false;
+    uint8_t fActiveBpc = 8;
+    XifbHdrMeta fHdrMeta {};
+    bool fTimingRangePublished = false;
     volatile bool fOverrideLoaded = false, fOverrideCheckedReady = false, fControllerReady = false;
     bool fControllerReadyPublished = false;
     thread_call_t fCtrlReadyCall = nullptr;
@@ -542,6 +555,81 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
             setProperty("XeGfxControllerReady", kOSBooleanTrue);
             XIFBLOG("XeGfxControllerReady published");
         }
+    }
+    bool offersTenBitDesktop() const {
+        return fModesActive && fTenBitReq && fSupports10Bpc;
+    }
+    bool offersHdr10() const {
+        return fModesActive && fHdrReq && fHdrCapable && fSupports10Bpc;
+    }
+    bool experimental30() const {
+        return fExp30Req && offersTenBitDesktop() && offersHdr10();
+    }
+    bool primary10(const IODetailedTimingInformationV2 &d) const {
+        return offersHdr10() && (d.detailedTimingModeID & 0xffff0000u) == 0x00050000u &&
+               d.dynamicRange == kIODynamicRangeHDR10;
+    }
+    IOIndex maxDesktopDepth(const IODetailedTimingInformationV2 &) const {
+        return (offersTenBitDesktop() || offersHdr10()) ? 1 : 0;
+    }
+    unsigned addHdr30Modes(unsigned n) {
+        if (!offersHdr10()) return n;
+        const unsigned cap = (unsigned)(sizeof fDT / sizeof fDT[0]);
+        unsigned slot = 0;
+        for (int i = 0; i < fEdidModeCount && n < cap; ++i) {
+            const XifbTiming &m = fEdidModes[i];
+            if (m.requiresDsc && !m.dscBppX16) continue;
+            IODetailedTimingInformationV2 hdr;
+            xifbTimingToIODT(m, 0x50000u | ((slot++ & 0x7fu) << 8), &hdr);
+            hdr.dynamicRange = kIODynamicRangeHDR10;
+            hdr.bitsPerColorComponent = kIOBitsPerColorComponent10;
+            hdr.colorimetry = kIOColorimetryBT2100;
+            hdr.pixelEncoding = kIOPixelEncodingRGB444;
+            bool dup = false;
+            for (unsigned j = 0; j < n; ++j) {
+                if (fDT[j].dynamicRange == kIODynamicRangeHDR10 &&
+                    fDT[j].horizontalActive == hdr.horizontalActive &&
+                    fDT[j].verticalActive == hdr.verticalActive &&
+                    fDT[j].pixelClock == hdr.pixelClock &&
+                    fDT[j].horizontalBlanking == hdr.horizontalBlanking &&
+                    fDT[j].verticalBlanking == hdr.verticalBlanking) {
+                    dup = true; break;
+                }
+            }
+            if (!dup) fDT[n++] = hdr;
+        }
+        return n;
+    }
+    void parseColorBootArgs() {
+        int fl = 0; uint32_t v = 0;
+        if (PE_parse_boot_argn("-xeintelfbno10bit", &fl, sizeof fl)) fTenBitReq = false;
+        else if (PE_parse_boot_argn("xeintelfb10bit", &v, sizeof v)) fTenBitReq = v != 0;
+        else if (PE_parse_boot_argn("nvfb10bit", &v, sizeof v)) fTenBitReq = v != 0;
+
+        if (PE_parse_boot_argn("-xeintelfbnohdr", &fl, sizeof fl)) fHdrReq = false;
+        else if (PE_parse_boot_argn("xeintelfbhdr", &v, sizeof v)) fHdrReq = v != 0;
+        else if (PE_parse_boot_argn("nvfbhdr", &v, sizeof v)) fHdrReq = v != 0;
+
+        if (PE_parse_boot_argn("-xeintelfbno30bitexp", &fl, sizeof fl)) fExp30Req = false;
+        else if (PE_parse_boot_argn("xeintelfb30bitexp", &v, sizeof v)) fExp30Req = v != 0;
+        else if (PE_parse_boot_argn("nvfb30bitexp", &v, sizeof v)) fExp30Req = v != 0;
+
+        if (fTenBitReq || fHdrReq || fExp30Req)
+            XIFBLOG("color boot-args: 10bit=%u hdr=%u exp30=%u", (unsigned)fTenBitReq, (unsigned)fHdrReq, (unsigned)fExp30Req);
+    }
+    void buildGopDscPrograms() {
+        fHaveBootDsc8 = false;
+        fHaveBootDsc10 = false;
+        if (!fBootW || !fBootH || (fBootDsc[1] & 0x80008000u) != 0x80008000u) return;
+        const uint16_t bppX16 = static_cast<uint16_t>(fBootDsc[3] & 0xffffu);
+        const uint16_t sw = static_cast<uint16_t>((fBootDsc[5] >> 16) & 0xffffu);
+        const uint16_t sh = static_cast<uint16_t>(fBootDsc[5] & 0xffffu);
+        fHaveBootDsc8 = xifbBuildDscProgramForGeometry(fBootW, fBootH, sw, sh, bppX16, fDscCaps, 8, fBootDsc8);
+        fHaveBootDsc10 = xifbBuildDscProgramForGeometry(fBootW, fBootH, sw, sh, bppX16, fDscCaps, 10, fBootDsc10);
+        fSupports10Bpc = fHaveBootDsc10 && xifbSinkSupports10Bpc(fDscCaps, fEdid, fEdidLen);
+        setProperty("XeGfxSupports10Bpc", fSupports10Bpc);
+        if (fTenBitReq && fSupports10Bpc)
+            setProperty("XeGfxL10rFlipEnabled", 1ULL, 32);
     }
     IOLock *fEdidLock = nullptr;
     IOMemoryMap *fMmio = nullptr; volatile uint32_t *fR = nullptr;
@@ -602,10 +690,17 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         r.minVerticalPulseWidthClocks = 1; r.maxVerticalPulseWidthClocks = 8192;
         r.maxNumLinks = 1; r.minLink0PixelClock = 25000; r.maxLink0PixelClock = 1200000;
         r.supportedPixelEncoding = kIORangePixelEncodingRGB444;
-        r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8;
+        r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8 |
+            ((fTenBitReq && fSupports10Bpc) || (fHdrReq && fHdrCapable && fSupports10Bpc)
+                 ? kIORangeBitsPerColorComponent10 : 0);
         r.supportedColorimetryModes = kIORangeColorimetryNativeRGB | kIORangeColorimetrysRGB;
         r.supportedDynamicRangeModes = kIORangeDynamicRangeSDR;
+        if (fHdrReq && fHdrCapable && fSupports10Bpc) {
+            r.supportedColorimetryModes |= kIORangeColorimetryBT2020 | kIORangeColorimetryBT2100;
+            r.supportedDynamicRangeModes |= kIORangeDynamicRangeHDR10;
+        }
         if (OSData *g = OSData::withBytes(&r, sizeof r)) { setProperty(kIOFBTimingRangeKey, g); g->release(); }
+        fTimingRangePublished = true;
     }
     void rebuildEdidModes(const char *src) {
         if (fEdidLen < 128) return;
@@ -638,6 +733,11 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         }
         fVrrMinHz = 0; fVrrMaxHz = 0;
         xifbEdidVerticalRange(fEdid, fEdidLen, &fVrrMinHz, &fVrrMaxHz);
+        fHdrMaxLumCode = 0;
+        fHdrCapable = xifbEdidHdrPq(fEdid, fEdidLen, &fHdrMaxLumCode);
+        buildGopDscPrograms();
+        setProperty("XeGfxHdrCapable", fHdrCapable);
+        if (fTimingRangePublished) publishTimingRange();
         if (!fOverrideLoaded) {
             fHwHz16 = fHwMeasHz16 ? xifbSnapHzModes(fEdidModes, fEdidModeCount, fHwMeasHz16)
                                  : (fEdidModeCount > 0 ? fEdidModes[0].refresh16 : 0);
@@ -766,6 +866,9 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
             if ((state & 1u) && xifbDpcdRead(0x120, &state, 1))
                 setProperty("XeGfxDpcdFecConfig", static_cast<uint64_t>(state), 32);
         }
+        uint8_t rxFeat = 0;
+        fSinkVscSdp = xifbDpcdRead(0x2210, &rxFeat, 1) && ((rxFeat & 0x08u) != 0);
+        setProperty("XeGfxDpcdVscSdp", fSinkVscSdp);
     }
     static void curFlush(const void *p, size_t n) {
         for (uintptr_t a = (uintptr_t)p & ~63ul, e = (uintptr_t)p + n; a < e; a += 64)
@@ -868,12 +971,13 @@ public:
                 if (modeResult == kIOReturnSuccess && mode != 0) {
                     fCurMode = fBootMode = mode;
                     fCurDepth = fBootDepth = depth;
-                    fNDT = seedEdidDT(0);
-                    publishTimingRange();
                     fModesActive = true;
+                    fNDT = addHdr30Modes(seedEdidDT(0));
+                    publishTimingRange();
                 }
-                XIFBLOG("experimental modes %s: native mode %#x, depth %u, result %#x",
-                        fModesActive ? "enabled" : "disabled", (unsigned)mode, (unsigned)depth, (unsigned)modeResult);
+                XIFBLOG("experimental modes %s: native mode %#x, depth %u, 10bit=%u hdr=%u, result %#x",
+                        fModesActive ? "enabled" : "disabled", (unsigned)mode, (unsigned)depth,
+                        (unsigned)offersTenBitDesktop(), (unsigned)offersHdr10(), (unsigned)modeResult);
             }
             // Defer high-mode readiness until newUserClient(0), with a 500 ms fallback.
             if (!fCtrlReadyCall) {
@@ -906,6 +1010,40 @@ public:
     IOReturn getAttribute(IOSelect attr, uintptr_t *value) override {
         if (attr == kIOHardwareCursorAttribute) { if (value) *value = fCurReady; return kIOReturnSuccess; }
         return IONDRVFramebuffer::getAttribute(attr, value);
+    }
+    IOReturn setAttribute(IOSelect attr, uintptr_t value) override {
+        if (attr == kIOFBHDRMetaDataAttribute) {
+            if (!offersHdr10() || value <= 0x1000) return value <= 0x1000 ? kIOReturnBadArgument : kIOReturnUnsupported;
+            const IOFBHDRMetaDataV1 &v = ((const IOFBHDRMetaData *)value)->v1;
+            fHdrMeta.primaryX[0] = v.displayPrimary_X0; fHdrMeta.primaryY[0] = v.displayPrimary_Y0;
+            fHdrMeta.primaryX[1] = v.displayPrimary_X1; fHdrMeta.primaryY[1] = v.displayPrimary_Y1;
+            fHdrMeta.primaryX[2] = v.displayPrimary_X2; fHdrMeta.primaryY[2] = v.displayPrimary_Y2;
+            fHdrMeta.whiteX = v.displayPrimary_X;       fHdrMeta.whiteY = v.displayPrimary_Y;
+            fHdrMeta.maxLum = v.desiredLuminance_Max;   fHdrMeta.minLum = v.desiredLuminance_Min;
+            fHdrMeta.maxCll = v.desiredLightLevel_Max;  fHdrMeta.maxFall = v.desiredLightLevel_Avg;
+            fHdrMetaSet = true;
+            XIFBLOG("HDR metadata: maxLum %u, minLum %u, CLL %u, FALL %u",
+                    (unsigned)fHdrMeta.maxLum, (unsigned)fHdrMeta.minLum,
+                    (unsigned)fHdrMeta.maxCll, (unsigned)fHdrMeta.maxFall);
+            if (fHdrActive && fR) {
+                XifbMtlPort port(fR);
+                xifbMtlWriteHdrSdp(port, true, fHdrMeta, fActiveBpc, fSinkVscSdp);
+            }
+            return kIOReturnSuccess;
+        }
+        return IONDRVFramebuffer::setAttribute(attr, value);
+    }
+    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                  void *param1, void *param2, void *param3, void *param4) override {
+        if (functionName && functionName->isEqualTo("xeScanoutFlags")) {
+            if (!param1) return kIOReturnBadArgument;
+            *static_cast<uint32_t *>(param1) = __atomic_load_n(&fScan30, __ATOMIC_ACQUIRE) ? 0x1u : 0u;
+            return kIOReturnSuccess;
+        }
+        return IONDRVFramebuffer::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+    }
+    const char *getPixelFormats() override {
+        return (offersTenBitDesktop() || offersHdr10()) ? kXifbPixelFormats10 : IONDRVFramebuffer::getPixelFormats();
     }
     IOReturn setCursorImage(void *img) override {
         if (!fCurReady) return IONDRVFramebuffer::setCursorImage(img);
@@ -991,6 +1129,7 @@ public:
                               !PE_parse_boot_argn("-xeintelfbsinglemode", &fl, sizeof fl);
             fRequireHighArm = PE_parse_boot_argn("-xeintelfbarmhigh", &fl, sizeof fl) != 0;
             fNoOverride = PE_parse_boot_argn("-xeintelfbnoedidoverride", &fl, sizeof fl) != 0;
+            parseColorBootArgs();
             fEdidLock = IOLockAlloc();
             PE_Video pv; bzero(&pv, sizeof pv);
             if (IOService::getPlatform()->getConsoleInfo(&pv) == kIOReturnSuccess && pv.v_width && pv.v_height) {
@@ -1143,6 +1282,26 @@ public:
     }
     IOReturn getAttributeForConnection(IOIndex ci, IOSelect attr, uintptr_t *value) override {
         if (fEdidLen && attr == kConnectionSupportsHLDDCSense) return kIOReturnSuccess;
+        if (ci == 0) {
+            if (attr == kConnectionColorModesSupported || attr == kConnectionColorMode) {
+                if (value) *value = 0x00000001;
+                return kIOReturnSuccess;
+            }
+            if (attr == kConnectionColorDepthsSupported ||
+                attr == kConnectionControllerDepthsSupported ||
+                attr == kConnectionControllerColorDepth) {
+                constexpr uintptr_t rgb8 = kIODisplayRGBColorComponentBits8;
+                constexpr uintptr_t rgb10 = kIODisplayRGBColorComponentBits10;
+                const bool tenOffer = offersTenBitDesktop() || offersHdr10();
+                if (value) {
+                    if (!tenOffer) *value = rgb8;
+                    else if (attr == kConnectionControllerColorDepth)
+                        *value = (fScan30 && (fCurDepth == 1 || fActiveBpc >= 10 || fHdrActive)) ? rgb10 : rgb8;
+                    else *value = rgb8 | rgb10;
+                }
+                return kIOReturnSuccess;
+            }
+        }
         IOReturn r = IONDRVFramebuffer::getAttributeForConnection(ci, attr, value);
         // <backlight> the panel is the built-in display (AppleBacklightDisplay looks for this flag)
         if (attr == kConnectionFlags && value && xifbBlFreq()) {
@@ -1178,14 +1337,15 @@ public:
             int idx = dtIndex(mode);
             if (idx >= 0) {
                 const IODetailedTimingInformationV2 &d = fDT[idx];
+                const bool hdrTwin = primary10(d);
                 bzero(info, sizeof *info);
-                info->maxDepthIndex = 0;
+                info->maxDepthIndex = maxDesktopDepth(d);
                 info->nominalWidth = d.horizontalActive;
                 info->nominalHeight = d.verticalActive;
                 info->refreshRate = xifbDtRefresh16(d);
                 info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeValidForHiResFlag |
-                              kDisplayModeAcceleratorBackedFlag | kDisplayModeNativeFlag;
-                if (dtIsBootRate(d)) info->flags |= kDisplayModeDefaultFlag;
+                              kDisplayModeAcceleratorBackedFlag | (hdrTwin ? 0 : kDisplayModeNativeFlag);
+                if (!hdrTwin && dtIsBootRate(d)) info->flags |= kDisplayModeDefaultFlag;
                 if (fEdidLen >= 128 && fEdid[21] && fEdid[22]) { info->imageWidth = fEdid[21] * 10; info->imageHeight = fEdid[22] * 10; }
                 return kIOReturnSuccess;
             }
@@ -1197,6 +1357,7 @@ public:
             info->imageWidth = fRawEdid[21] * 10;
             info->imageHeight = fRawEdid[22] * 10;
         }
+        if (offersTenBitDesktop() || offersHdr10()) info->maxDepthIndex = 1;
         info->flags |= kDisplayModeValidForHiResFlag;
         return r;
     }
@@ -1225,9 +1386,29 @@ public:
         return IONDRVFramebuffer::getTimingInfoForDisplayMode(mode, info);
     }
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi) override {
-        if (fModesActive && mode != fBootMode && dtIndex(mode) >= 0)
-            return IONDRVFramebuffer::getPixelInformation(fBootMode, depth, aperture, pi);
-        return IONDRVFramebuffer::getPixelInformation(mode, depth, aperture, pi);
+        if (!pi) return kIOReturnBadArgument;
+        if (!fModesActive) return IONDRVFramebuffer::getPixelInformation(mode, depth, aperture, pi);
+        if (aperture != kIOFBSystemAperture) return IONDRVFramebuffer::getPixelInformation(fBootMode, depth, aperture, pi);
+        const bool tenOffer = offersTenBitDesktop() || offersHdr10();
+        if (depth != 0 && !(depth == 1 && tenOffer)) return kIOReturnUnsupportedMode;
+        const int idx = (mode != fBootMode) ? dtIndex(mode) : -1;
+        if (mode != fBootMode && idx < 0) return kIOReturnUnsupportedMode;
+        IOReturn r = IONDRVFramebuffer::getPixelInformation(fBootMode, 0, aperture, pi);
+        if (r != kIOReturnSuccess) return r;
+        const bool rgb10 = (depth == 1) || (idx >= 0 && primary10(fDT[idx]));
+        if (rgb10) {
+            pi->bitsPerPixel = 32;
+            pi->pixelType = kIORGBDirectPixels;
+            pi->componentCount = 3;
+            pi->bitsPerComponent = 10;
+            pi->componentMasks[0] = 0x3ff00000;
+            pi->componentMasks[1] = 0x000ffc00;
+            pi->componentMasks[2] = 0x000003ff;
+            bzero(pi->pixelFormat, sizeof pi->pixelFormat);
+            bcopy(kIO30BitDirectPixels, pi->pixelFormat, sizeof kIO30BitDirectPixels);
+            pi->flags = 0;
+        }
+        return kIOReturnSuccess;
     }
     IOReturn connectFlags(IOIndex ci, IODisplayModeID mode, IOOptionBits *flags) override {
         if (fModesActive && mode != fBootMode) {
@@ -1265,7 +1446,7 @@ public:
         }
         if (descripSize == sizeof(IOFBDisplayModeDescription)) {
             IODisplayModeInformation *info = &((IOFBDisplayModeDescription *)description)->info;
-            info->maxDepthIndex = 0;
+            info->maxDepthIndex = maxDesktopDepth(*d);
             info->nominalWidth = d->horizontalActive;
             info->nominalHeight = d->verticalActive;
             info->refreshRate = xifbDtRefresh16(*d);
@@ -1278,7 +1459,7 @@ public:
         ensureEdidOverride();
         if (!array) {
             removeProperty(kIOFBDetailedTimingsKey);
-            fNDT = seedEdidDT(0);
+            fNDT = addHdr30Modes(seedEdidDT(0));
             return kIOReturnSuccess;
         }
         const unsigned cap = (unsigned)(sizeof fDT / sizeof fDT[0]);
@@ -1289,7 +1470,9 @@ public:
             if (!data || data->getLength() < sizeof(IODetailedTimingInformationV2)) continue;
             IODetailedTimingInformationV2 t;
             bcopy(data->getBytesNoCopy(), &t, sizeof t);
-            if (!t.detailedTimingModeID || t.detailedTimingModeID == (UInt32)fBootMode || dtIsBootRate(t)) continue;
+            const bool isHdr = t.dynamicRange == kIODynamicRangeHDR10;
+            if (isHdr && !offersHdr10()) continue;
+            if (!t.detailedTimingModeID || t.detailedTimingModeID == (UInt32)fBootMode || (!isHdr && dtIsBootRate(t))) continue;
             if (t.horizontalScaled || t.verticalScaled || (t.scalerFlags & kIOScaleRotateFlags)) continue;
             int mi = xifbMatchTiming(fEdidModes, fEdidModeCount, t.horizontalActive, t.verticalActive, xifbDtRoundedHz(t));
             if (mi < 0 || (fEdidModes[mi].requiresDsc && !fEdidModes[mi].dscBppX16)) continue;
@@ -1301,11 +1484,11 @@ public:
             fDT[n++] = t;
         }
         const unsigned fromMac = n;
-        n = seedEdidDT(n);
+        n = addHdr30Modes(seedEdidDT(n));
         fNDT = n;
         setProperty(kIOFBDetailedTimingsKey, array);
         setProperty("XeGfxDetailedTimings", (unsigned long long)n, 32);
-        XIFBLOG("setDetailedTimings: %u installed (%u macOS, %u EDID/DisplayID; offered %u), current %#x",
+        XIFBLOG("setDetailedTimings: %u installed (%u macOS, %u EDID/DisplayID+HDR; offered %u), current %#x",
                 n, fromMac, n - fromMac, offered, (unsigned)fCurMode);
         return kIOReturnSuccess;
     }
@@ -1332,45 +1515,74 @@ public:
     }
     IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
         if (!fModesActive) return IONDRVFramebuffer::setDisplayMode(mode, depth);
-        if (depth != fBootDepth) return kIOReturnUnsupportedMode;
-        if (mode == fCurMode) return kIOReturnSuccess;
+        const bool tenOffer = offersTenBitDesktop() || offersHdr10();
+        if (depth != fBootDepth && !(depth == 1 && tenOffer)) return kIOReturnUnsupportedMode;
+        const int idx = (mode != fBootMode) ? dtIndex(mode) : -1;
+        if (mode != fBootMode && idx < 0) return kIOReturnUnsupportedMode;
+        const bool wantHdr = offersHdr10() && idx >= 0 && fDT[idx].dynamicRange == kIODynamicRangeHDR10;
+        const bool wantTen = (depth == 1 || wantHdr) && fSupports10Bpc;
+        if (mode == fCurMode && depth == fCurDepth && fScan30 == wantTen && fHdrActive == wantHdr)
+            return kIOReturnSuccess;
         if (!fR || !xifbC10DpClockKHz(fBootC10Pll)) return kIOReturnUnsupportedMode;
 
+        const bool useBootLink = (mode == fBootMode) || (idx >= 0 && dtIsBootRate(fDT[idx]));
         XifbMtlScanout target = fBootScanout;
         uint64_t pixelClock = 0;
         uint32_t expectedHz = fHwHz16;
-        if (mode != fBootMode) {
-            const int idx = dtIndex(mode);
-            if (idx < 0) return kIOReturnUnsupportedMode;
+        if (useBootLink) {
+            const int bi = xifbFindModeByHz(fEdidModes, fEdidModeCount, fHwHz16);
+            if (bi >= 0) pixelClock = fEdidModes[bi].pixelClock;
+            target.bpc = wantTen ? 10 : 8;
+            target.scan30 = wantTen;
+            target.hdr = wantHdr;
+            target.useVscSdp = wantHdr && fSinkVscSdp;
+            target.hdrMeta = fHdrMeta;
+            if (wantTen ? fHaveBootDsc10 : fHaveBootDsc8) {
+                target.hasDsc = true;
+                target.dsc = wantTen ? fBootDsc10 : fBootDsc8;
+            }
+        } else {
             const auto &d = fDT[idx];
             const int mi = xifbMatchTiming(fEdidModes, fEdidModeCount, d.horizontalActive, d.verticalActive, xifbDtRoundedHz(d));
             if (mi < 0) return kIOReturnUnsupportedMode;
             const auto &timing = fEdidModes[mi];
+            const uint8_t targetBpc = wantTen ? 10 : 8;
             XifbMtlMode program {};
-            if (!xifbBuildMtlMode(timing, fDscCaps, 810000, fSinkLanes, program) ||
-                program.dsc.enginePps[0] != fBootDsc[2] || program.dsc.enginePps[1] != fBootDsc[3] ||
+            if (!xifbBuildMtlMode(timing, fDscCaps, 810000, fSinkLanes, program, targetBpc) ||
+                program.dsc.enginePps[1] != fBootDsc[3] ||
                 program.dsc.enginePps[2] != fBootDsc[4] || program.dsc.enginePps[3] != fBootDsc[5] ||
                 program.dsc.enginePps[16] != fBootDsc[6])
                 return kIOReturnUnsupportedMode;
-            target = xifbMtlHighScanout(program, fBootScanout, timing.pixelClock);
+            if (targetBpc == 8 && program.dsc.enginePps[0] != fBootDsc[2])
+                return kIOReturnUnsupportedMode;
+            target = xifbMtlHighScanout(program, fBootScanout, timing.pixelClock,
+                                        targetBpc, wantTen, wantHdr, true, wantHdr && fSinkVscSdp, fHdrMeta);
             pixelClock = timing.pixelClock;
             expectedHz = timing.refresh16;
         }
-        if (mode != fBootMode && !__atomic_load_n(&fControllerReadyPublished, __ATOMIC_ACQUIRE)) {
+        if (!useBootLink && !__atomic_load_n(&fControllerReadyPublished, __ATOMIC_ACQUIRE)) {
             XIFBLOG("Display14 deferred high refresh mode %#x before controller ready", (unsigned)mode);
             return kIOReturnNotReady;
         }
-        if (mode != fBootMode && fRequireHighArm &&
+        if (!useBootLink && fRequireHighArm &&
             !__atomic_exchange_n(&fHighModesetArmed, false, __ATOMIC_ACQ_REL)) {
             XIFBLOG("Display14 rejected unarmed high refresh mode %#x", (unsigned)mode);
             return kIOReturnNotReady;
         }
         XifbMtlPort port(fR);
         uint32_t measured = 0;
-        const auto result = xifbMtlSwitchScanout(port, target, fActiveC10Pll, pixelClock, expectedHz, fHz16, measured);
+        auto result = xifbMtlSwitchScanout(port, target, fActiveC10Pll, pixelClock, expectedHz, fHz16, measured);
+        if (result == XifbMtlScanoutResult::restored && wantTen && !wantHdr && fHaveBootDsc8) {
+            XIFBLOG("Display14 10 bpc link modeset %#x restored -- retrying 8 bpc link with 30-bit scanout", (unsigned)mode);
+            target.bpc = 8;
+            target.dsc = fBootDsc8;
+            target.hasDsc = true;
+            result = xifbMtlSwitchScanout(port, target, fActiveC10Pll, pixelClock, expectedHz, fHz16, measured);
+        }
         setProperty("XeGfxModesetResult", static_cast<uint64_t>(result), 32);
-        XIFBLOG("Display14 modeset %u: result %u, frame counter %u.%02u Hz",
-                mode, (unsigned)result, measured >> 16, (measured & 0xffffu) * 100u >> 16);
+        XIFBLOG("Display14 modeset %#x depth=%u bpc=%u scan30=%u hdr=%u: result %u, frame counter %u.%02u Hz",
+                (unsigned)mode, (unsigned)depth, (unsigned)target.bpc, (unsigned)target.scan30,
+                (unsigned)target.hdr, (unsigned)result, measured >> 16, (measured & 0xffffu) * 100u >> 16);
         if (result != XifbMtlScanoutResult::applied) {
             if (result == XifbMtlScanoutResult::restoreFailed) {
                 setProperty("XeGfxMeasuredRefresh16", 0ULL, 32);
@@ -1381,12 +1593,22 @@ public:
 
         fActiveC10Pll = target.pll;
         fCurMode = mode; fCurDepth = depth; fHz16 = measured;
+        __atomic_store_n(&fScan30, target.scan30, __ATOMIC_RELEASE);
+        fActiveBpc = target.bpc;
+        fHdrActive = target.hdr;
         uint64_t period = 0;
         nanoseconds_to_absolutetime(65536ull * 1000000000ull / measured, &period);
         __atomic_store_n(&fVblPeriodAbs, period, __ATOMIC_RELAXED);
+        IOPixelInformation desc = {};
+        const bool described = getPixelInformation(mode, depth, kIOFBSystemAperture, &desc) == kIOReturnSuccess;
         setProperty("XeGfxCurrentModeID", static_cast<uint64_t>(fCurMode), 32);
         setProperty("XeGfxCurrentRefreshHz", static_cast<uint64_t>((measured + 0x8000u) >> 16), 32);
         setProperty("XeGfxMeasuredRefresh16", static_cast<uint64_t>(measured), 32);
+        setProperty("XeGfxDesktopDepth", static_cast<uint64_t>(depth), 32);
+        setProperty("XeGfxDesktopBpc", static_cast<uint64_t>(described ? desc.bitsPerComponent : 0), 32);
+        setProperty("XeGfxScan30", static_cast<uint64_t>(fScan30 ? 1u : 0u), 32);
+        setProperty("XeGfxLinkBpc", static_cast<uint64_t>(fActiveBpc), 32);
+        setProperty("XeGfxHDRActive", static_cast<uint64_t>(fHdrActive ? 1u : 0u), 32);
         return kIOReturnSuccess;
     }
 };
